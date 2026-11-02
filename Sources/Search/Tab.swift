@@ -2066,6 +2066,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         }
         // The few sites whose ad-blocker test Shield answers (AdWalls.swift).
         scripts += AdWalls.scripts(for: Dusk.host(of: url ?? pageAddress))
+        add(AdSkip.script, .atDocumentStart, mainFrameOnly: true, in: .page)
         if !css.isEmpty {
             add(Veiling.style(css), .atDocumentStart, mainFrameOnly: true, in: Web.world)
         }
