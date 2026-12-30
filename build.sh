@@ -376,10 +376,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>Websites you visit can ask for your location. Search asks you each time a site does, unless you choose Always allow for it; Settings › Privacy forgets those choices.</string>
   <key>NSDownloadsFolderUsageDescription</key>
   <string>Files you download are saved to your Downloads folder.</string>
+  <!-- Settings › Appearance › Tabs › Spotify in the sidebar: macOS asks
+       before Search may send Apple events to the Spotify app, which is how
+       it says what plays. Spotify has a scripting dictionary of its own;
+       no account is connected. -->
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Search asks to control Spotify so the song playing there can show at the foot of the sidebar, with its pause and play.</string>
   <!-- Only once you turn on Settings › Passwords › Fill in your contact
        details: your own card, never anyone else's (MeCard.swift). -->
   <key>NSContactsUsageDescription</key>
   <string>Search fills in forms with the details on your own card in Contacts, once you pick them under a box. It reads no one else's card and saves no copy of yours.</string>
+  <!-- Only once you turn on Settings › Spaces & Pins › Next meeting on
+       calendar pins. macOS 14 and later read only this key, not the older
+       NSCalendarsUsageDescription (Meetings.swift). -->
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Search shows your next meeting on a pinned calendar site, a few minutes before it starts. It only reads your events to show that, and saves or sends none of them.</string>
 </dict>
 </plist>
 PLIST
@@ -561,6 +572,20 @@ $(cat "$ENTRY")"
 sign_postquantum() {
   local PUBLIC
   PUBLIC="$(sed -n 's/.*static let postQuantumKey = "\([A-Za-z0-9+/=]*\)".*/\1/p' Sources/Search/Updater.swift)"
+  # SEARCH_MLDSA_WITH_BACKUP=1: sign with the backup key (its private half
+  # kept apart), should the first one be lost.
+  if [ "${SEARCH_MLDSA_WITH_BACKUP:-}" = 1 ]; then
+    PUBLIC="$(sed -n 's/.*static let postQuantumBackupKey = "\([A-Za-z0-9+/=]*\)".*/\1/p' Sources/Search/Updater.swift)"
+  fi
+  # SEARCH_MLDSA_UNSIGNED=1: no ML-DSA signature at all, for the one release
+  # that carries new keys after the old one was lost (see publish.sh).
+  if [ "${SEARCH_MLDSA_UNSIGNED:-}" = 1 ]; then
+    if [ -n "${SEARCH_MLDSA_KEY_FILE:-}" ] || [ -n "${SEARCH_MLDSA_KEYCHAIN:-}" ] || [ -n "${SEARCH_MLDSA_WITH_BACKUP:-}" ]; then
+      echo "SEARCH_MLDSA_UNSIGNED=1 and a key to sign with: pick one" >&2; exit 1
+    fi
+    echo "warning: the feed goes out WITHOUT its ML-DSA signature (SEARCH_MLDSA_UNSIGNED=1)" >&2
+    return 0
+  fi
   if [ -n "${SEARCH_MLDSA_KEY_FILE:-}" ] || [ -n "${SEARCH_MLDSA_KEYCHAIN:-}" ]; then
     [ -n "$PUBLIC" ] || { echo "asked to sign the feed with ML-DSA, but Updater.postQuantumKey is empty — paste the key scripts/mldsa-keygen printed" >&2; exit 1; }
     if [ -n "${SEARCH_MLDSA_KEY_FILE:-}" ]; then

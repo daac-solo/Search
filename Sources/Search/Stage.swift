@@ -136,7 +136,8 @@ struct Page: View {
             }
 
             if let failure = tab.failure {
-                Trouble(message: failure) { tab.reload() }
+                Trouble(message: failure, address: tab.failedAt ?? tab.address,
+                        back: tab.canGoBack ? { tab.back() } : nil) { tab.reload() }
                     .transition(.opacity)
             }
 
@@ -343,6 +344,12 @@ struct WebStage: NSViewRepresentable {
 }
 
 final class StageView: NSView {
+    /// The stage runs under the window's hidden title bar, edge to edge, as
+    /// the page and a docked Web Inspector do: nothing above them is chrome
+    /// to keep clear of. Left to AppKit, a side-docked inspector inherited
+    /// the title bar's safe area and lost the top of its tab row to it.
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsetsZero }
+
     /// What this stage has been told to show, and the only thing it keeps.
     ///
     /// It used to track that *and* what it was holding, and reconcile the two.
@@ -588,10 +595,65 @@ final class StageView: NSView {
     override func layout() {
         super.layout()
         applyCard()
-        settle()
+        if let wanted,
+           window != nil,
+           wanted.alphaValue >= 1,
+           subviews.count == 1,
+           subviews[0] === wanted,
+           landing == nil,
+           parting == nil,
+           awayFromHere == nil,
+           leftFullScreen == nil,
+           calls.isEmpty,
+           ((wanted as? WKWebView)?.fullscreenState ?? .notInFullscreen) == .notInFullscreen {
+            if wanted.frame != bounds { wanted.frame = bounds }
+        } else {
+            settle()
+            fitInspectors()
+        }
         // The glass under the window leaves the page out only while it
         // stands still (GlassPanes).
-        GlassPanes.unsettle(window)
+        if GlassPanes.hasPanes(in: window) { GlassPanes.unsettle(window) }
+    }
+
+    /// WebKit docks an inspector beside the page in this view, but clips it
+    /// to the window's contentLayoutRect, below the title bar. As the stage
+    /// runs up under the hidden title bar, a side-docked inspector was left
+    /// with a strip of the window's background above its tab bar. It fills
+    /// the stage's height here; docked underneath it already does and keeps
+    /// its height. WebKit lays it out again whenever the window's
+    /// contentLayoutRect or the page's frame changes, so the frame is
+    /// followed rather than only laid out once.
+    private func fitInspector(_ view: NSView) {
+        guard view.superview === self, Self.isInspector(view) else { return }
+        let frame = view.frame
+        // A bottom dock spans the whole stage across; a side dock is narrower.
+        guard frame.width < bounds.width - 0.5 else { return }
+        let full = CGRect(x: frame.minX, y: bounds.minY, width: frame.width, height: bounds.height)
+        if frame != full { view.frame = full }
+    }
+
+    private func fitInspectors() {
+        for view in subviews where Self.isInspector(view) { fitInspector(view) }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitInspectors()
+    }
+
+    @objc private func inspectorMoved(_ note: Notification) {
+        guard let view = note.object as? NSView else { return }
+        fitInspector(view)
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        guard Self.isInspector(subview) else { return }
+        subview.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(inspectorMoved(_:)),
+                                               name: NSView.frameDidChangeNotification, object: subview)
+        fitInspector(subview)
     }
 
     /// A key the page didn't use, stopped here. WebKit gives such a key back
@@ -624,6 +686,7 @@ final class StageView: NSView {
             dock.removeFromSuperview()
         }
         let chosen = page !== wanted
+        if chosen, let leaving = wanted as? PageView { InWindowFullScreen.leave(leaving) }
         if chosen, let leaving = wanted as? WKWebView, leaving.fullscreenState != .notInFullscreen,
            subviews.contains(where: Self.isPlaceholder) {
             leftFullScreen = leaving
@@ -640,6 +703,7 @@ final class StageView: NSView {
     /// under that tab, is all there is of it here. Or none is left at all.
     private var stranded: WKWebView? {
         guard let web = wanted as? WKWebView, web.fullscreenState != .notInFullscreen,
+              (web as? PageView)?.usesInWindowFullScreen != true,
               web.superview !== self else { return nil }
         guard web === leftFullScreen || !subviews.contains(where: Self.isPlaceholder) else { return nil }
         return web
@@ -710,7 +774,8 @@ final class StageView: NSView {
         // placeholder's frame: kept at this stage's size, the chrome having
         // come back before that (see Tab.immersed), the page comes home at
         // its own size and is laid out once.
-        if let web = wanted as? WKWebView, web.fullscreenState != .notInFullscreen {
+        if let web = wanted as? WKWebView, web.fullscreenState != .notInFullscreen,
+           (web as? PageView)?.usesInWindowFullScreen != true {
             for view in subviews where view !== web && Self.isPlaceholder(view) && view.frame != bounds {
                 view.frame = bounds
             }
@@ -755,7 +820,12 @@ final class StageView: NSView {
             // Once home it is put away as any tab behind is (see the
             // fullscreenState watch in Tab.build).
             if Self.isPlaceholder(view) { continue }
-            if let page = view as? WKWebView, page.fullscreenState != .notInFullscreen { continue }
+            if let page = view as? WKWebView, page.fullscreenState != .notInFullscreen {
+                // A tab switched away from while entering still needs a
+                // frame to finish entry before WebKit can take it out again.
+                if (page as? PageView)?.usesInWindowFullScreen == true { hold(page) }
+                continue
+            }
             // Unseen, and still drawn: WebKit asks whether its view is in a
             // window and not hidden, not whether anything shows of it.
             if view === parting {
@@ -878,7 +948,12 @@ final class StageView: NSView {
     /// closed tab's page is no tab's: its placeholder stood for nothing, and
     /// stayed under every blank tab until Search was quit. The tests' too.
     var anyPageAway: () -> Bool = {
-        Browsers.all.contains { $0.tabs.contains { ($0.built?.fullscreenState ?? .notInFullscreen) != .notInFullscreen } }
+        Browsers.all.contains {
+            $0.tabs.contains { tab in
+                guard let web = tab.built else { return false }
+                return !web.usesInWindowFullScreen && web.fullscreenState != .notInFullscreen
+            }
+        }
     }
 
     /// Whether the page come home has waited too long for WebKit.
@@ -890,6 +965,9 @@ final class StageView: NSView {
     /// WebKit's placeholder gone: the page that came home is put away.
     override func willRemoveSubview(_ subview: NSView) {
         super.willRemoveSubview(subview)
+        if Self.isInspector(subview) {
+            NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: subview)
+        }
         // Not while this stage itself goes: a view being let go of takes its
         // subviews out, and can't be referred to, even weakly, any more.
         guard window != nil, Self.isPlaceholder(subview) else { return }
@@ -967,36 +1045,6 @@ final class CallWatch: NSObject {
     override func observeValue(forKeyPath keyPath: String?, of object: Any?,
                                change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
         DispatchQueue.main.async { [weak self] in self?.changed() }
-    }
-}
-
-/// What there is to say when the page never came. One line, and the only thing
-/// worth offering — another go. A second line in the message is a hint,
-/// drawn smaller under it.
-struct Trouble: View {
-    let message: String
-    let retry: () -> Void
-
-    var body: some View {
-        let lines = message.split(separator: "\n", maxSplits: 1).map(String.init)
-        VStack(spacing: 10) {
-            VStack(spacing: 4) {
-                Text(lines.first ?? message)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Palette.ink)
-                if lines.count > 1 {
-                    Text(lines[1])
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.muted)
-                }
-            }
-            Button("Try again", action: retry)
-                .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(Palette.muted)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.ground)
     }
 }
 
@@ -1650,10 +1698,32 @@ final class RestingLights: NSView {
     /// had, which with the app behind can be from before the pointer came,
     /// and the circles stayed over the lit buttons on Sequoia (#2484).
     override func draw(_ dirty: NSRect) {
-        let pointer = window.map { convert($0.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil) }
-        guard !over, RestingLights.drawn(spots: spots, pointer: pointer) else { return }
+        if !RestingLights.under {
+            let pointer = window.map { convert($0.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil) }
+            guard !over, RestingLights.drawn(spots: spots, pointer: pointer) else { return }
+        }
         Palette.NS.resting.setFill()
-        for spot in spots { NSBezierPath(ovalIn: spot).fill() }
+        for spot in spots { NSBezierPath(ovalIn: RestingLights.disc(in: spot)).fill() }
+    }
+
+    /// On Sequoia macOS draws its own buttons over these, lit or not (both
+    /// recordings of #1838 and #2484 show it), and lights them from further
+    /// off than their frames. Stepping aside there only bared the buttons'
+    /// own faint grey before they lit, and staying showed around them: these
+    /// stay, no larger than the buttons, and what macOS lights covers them.
+    private static let under: Bool = {
+        if #available(macOS 26, *) { return false }
+        if #available(macOS 15, *) { return true }
+        return false
+    }()
+
+    /// The circle macOS draws in a button's frame. Before macOS 26 the frame
+    /// is 14 by 16 and the circle 12 across in its middle: filled whole, it
+    /// came out an oval, a grey ring around the lit button (#2800).
+    static func disc(in spot: CGRect) -> CGRect {
+        guard spot.height > spot.width else { return spot }
+        let across = spot.width - 2
+        return CGRect(x: spot.midX - across / 2, y: spot.midY - across / 2, width: across, height: across)
     }
 
     /// Whether the circles are drawn with the pointer at `pointer`: not

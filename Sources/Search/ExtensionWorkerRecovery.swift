@@ -2,6 +2,7 @@ import WebKit
 
 /// Passive port subscriptions, scoped to the native background they belong to.
 /// Neither this bridge nor its messages can initiate recovery or call APIs.
+/// `hold`, for a worker with a port to an app, only keeps one that runs.
 @available(macOS 15.4, *)
 @MainActor
 final class ExtensionWorkerRecovery {
@@ -81,6 +82,18 @@ final class ExtensionWorkerRecovery {
         return backgrounds[id]?.lifetime
     }
 
+    /// The worker running now, if one is.
+    func worker(of id: String) -> UUID? { lifetime(for: id) }
+
+    /// Gives a running worker its 30 idle seconds again. WebKit counts them
+    /// from the last time it was asked for its background, and asking for
+    /// one that runs does nothing else. Only for the worker named: one that
+    /// has gone, or been replaced, isn't started again by this.
+    func hold(_ id: String, worker: UUID) {
+        guard lifetime(for: id) == worker else { return }
+        contexts[id]?.value?.loadBackgroundContent { _ in }
+    }
+
     func observe(_ id: String, generation: Int, token: String) async -> Int? {
         await withCheckedContinuation { done in
             observe(id, generation: generation, token: token, lifetime: lifetime(for: id)) { done.resume(returning: $0) }
@@ -122,6 +135,7 @@ final class ExtensionWorkerRecovery {
         let scope = Extensions.owner(of: context)?.scoped(id) ?? id
         ExtensionNative.stopWorkerHosts(of: scope)
         ExtensionWatch.workerGone(of: scope)
+        ExtensionProxyAuth.workerGone(of: scope)
         createdWorker(id, lifetime: background.lifetime)
     }
 

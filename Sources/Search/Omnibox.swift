@@ -52,6 +52,7 @@ struct Omnibox: View {
     /// for a cover over more than a card (the whole window's field).
     var corner: CGFloat = 0
     var squareTop = false
+    @Environment(\.blankPreview) private var preview
 
     init(browser: Browser, over: Bool, fitted: Bool = false, tab: Tab.ID? = nil, listOnly: CGFloat? = nil, high: Bool = false,
          corner: CGFloat = 0, squareTop: Bool = false) {
@@ -67,11 +68,15 @@ struct Omnibox: View {
         self.listOnly = listOnly
     }
 
+    private var showsList: Bool {
+        !preview && (!browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil)
+    }
+
     var body: some View {
         let tuning = !over && listOnly == nil ? Self.themedTuning(prefs, high: high) : nil
         Group {
             if let width = listOnly {
-                if browser.fieldShowing, !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil {
+                if browser.fieldShowing, showsList {
                     list.frame(width: width)
                 }
             } else if fitted || high || tuning != nil {
@@ -106,11 +111,16 @@ struct Omnibox: View {
         min(Metrics.fieldWidth * scale, max(0, room - 28))
     }
 
-    /// Centred on a window that wide, the field and its list stand clear of
-    /// a column that wide at the window's side, with a margin (#2254).
-    static func clearsColumn(window: CGFloat, column: CGFloat) -> Bool {
-        guard column > 0 else { return true }
-        return (window - width(in: window)) / 2 >= column + 14
+    /// One-sided padding for a window-centred field. Keep the centre until
+    /// the column reaches the field's margin, then move just enough to stay
+    /// clear of the column. Jumping straight to full-column padding at that
+    /// threshold moved the field by half a column in a single drag frame.
+    /// If there isn't room for the usual width, use the page beside the
+    /// column and let `width(in:scale:)` fit it to the remaining room (#2254).
+    static func columnInset(window: CGFloat, column: CGFloat, scale: CGFloat = 1) -> CGFloat {
+        guard column > 0 else { return 0 }
+        let clear = (window - width(in: window, scale: scale)) / 2 - 14
+        return min(column, max(0, 2 * (column - clear)))
     }
 
     /// `top`: the field that far down from the top, rather than a little
@@ -124,7 +134,7 @@ struct Omnibox: View {
             // the middle of the window): the pane's, made a moment after the
             // window's, took the keys and went, leaving them to nothing, so
             // ⌘T's and ⌘L's field had no caret (idea 1033).
-            if browser.fieldShowing, !browser.editingInline, high || !browser.fieldOnWindow {
+            if preview || (browser.fieldShowing && !browser.editingInline && (high || !browser.fieldOnWindow)) {
                 if over {
                     // Reset the cursor over the dimmed cover and floating tiles
                     // when leaving the address field (#2039).
@@ -145,7 +155,6 @@ struct Omnibox: View {
                         .transition(.opacity)
                 }
 
-                let showsList = !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil
                 let showsTiles = over && HomeTiles.showing(browser)
 
                 field(scale: scale)
@@ -194,12 +203,22 @@ struct Omnibox: View {
 
     private func field(scale: CGFloat) -> some View {
         let clarity = over ? 0 : Self.themedTuning(prefs, high: high)?.fieldClarity ?? 0
+        let size = AddressField.defaultSize * scale
         return HStack(spacing: 8) {
-            if let site = browser.siteChip {
-                SiteChip(site: site)
-                    .transition(.scale(scale: 0.9, anchor: .leading).combined(with: .opacity))
+            if preview {
+                // No AppKit field until activation: even a disabled field
+                // can ask the window for first responder on appearance.
+                Text(AddressField.blankPlaceholder(size: size))
+                    .lineLimit(1)
+                    .padding(.leading, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                if let site = browser.siteChip {
+                    SiteChip(site: site)
+                        .transition(.scale(scale: 0.9, anchor: .leading).combined(with: .opacity))
+                }
+                AddressField(browser: browser, tab: tab, size: size)
             }
-            AddressField(browser: browser, tab: tab, size: 15.5 * scale)
         }
             .animation(Motion.quick, value: browser.siteChip)
             .frame(height: 22 * scale)
@@ -262,7 +281,9 @@ struct Omnibox: View {
                     .onTapGesture { _ = browser.lockSiteOffer() }
             }
             ForEach(Array(browser.offers.enumerated()), id: \.element.id) { index, offer in
-                Row(offer: offer, picked: browser.picked == index)
+                // Not in ⌘K, where every row but the last is an open tab.
+                Row(offer: offer, picked: browser.picked == index,
+                    switches: !browser.summoning && browser.picked == index && browser.switchesToTab(offer))
                     .contentShape(Rectangle())
                     .onTapGesture { browser.take(offer) }
             }
@@ -291,6 +312,8 @@ struct Omnibox: View {
         /// Where the arrow keys have walked to. The pointer gets its own,
         /// quieter mark, and changes nothing but the look of the row.
         let picked: Bool
+        /// Return on it goes to a tab already open, and it says so.
+        var switches = false
 
         @State private var hovering = false
 
@@ -351,6 +374,13 @@ struct Omnibox: View {
                     Text(key)
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.muted)
+                }
+                if switches {
+                    Text("Switch to Tab")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.muted)
+                        .lineLimit(1)
+                        .layoutPriority(2)
                 }
                 if offer.kind == .bookmark {
                     // Kept by you, not only visited: the bookmark's mark,
@@ -613,9 +643,10 @@ struct AddressField: NSViewRepresentable {
     /// The pane's page, for a field standing on one (see Coordinator.focus).
     var tab: Tab.ID?
     /// Its type, smaller in the address line (AddressLine.swift).
-    var size: CGFloat = 15.5
+    fileprivate static let defaultSize: CGFloat = 15.5
+    var size: CGFloat
 
-    init(browser: Browser, tab: Tab.ID? = nil, size: CGFloat = 15.5) {
+    init(browser: Browser, tab: Tab.ID? = nil, size: CGFloat = AddressField.defaultSize) {
         self.browser = browser
         self.typing = browser.typing
         self.tab = tab
@@ -687,15 +718,20 @@ struct AddressField: NSViewRepresentable {
         return field
     }
 
+    private static let blankPrompt = "Enter a web address"
+    fileprivate static func blankPlaceholder(size: CGFloat) -> AttributedString {
+        AttributedString(placeholder(blankPrompt, size: size))
+    }
+
     /// What the empty field asks for: with a site put in it with Tab, the
     /// words to search that site for; otherwise an address, and where it
     /// will open, since the field looks the same whichever key raised it.
     /// In the address bar there is no doubt where: it is the tab's own.
     private static func placeholderWords(for browser: Browser) -> String {
         if let site = browser.siteChip { return "Search \(site.name)" }
-        if browser.editingInline { return "Enter a web address" }
+        if browser.editingInline { return blankPrompt }
         switch browser.fieldMode {
-        case .blank: return "Enter a web address"
+        case .blank: return blankPrompt
         case .newTab: return "New tab: enter a web address"
         case .thisTab: return "This tab: enter a web address"
         case .switcher: return "Switch to an open tab"

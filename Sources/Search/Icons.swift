@@ -19,6 +19,18 @@ final class Favicons {
     /// tab on that site can put on the one that is now its own.
     var arrived: ((String) -> Void)?
 
+    /// Said each time a site's icon arrives, for what draws icons straight
+    /// from the cache rather than from a tab: the bookmarks, on the bar and
+    /// in the column. They read `cached` as they draw, and nothing drew them
+    /// again when an icon came, so after Clear History a bookmark's icon
+    /// stayed a letter until the pointer went over it.
+    let arrivals = Arrivals()
+
+    final class Arrivals: ObservableObject {
+        @Published private(set) var count = 0
+        func tell() { count &+= 1 }
+    }
+
     /// What a page was last seen wearing: the icon it declared in each look,
     /// by that icon's name on disk (see `ident`), and when. `seen` is 0 for
     /// one that stands for the whole site without a page having said so: an
@@ -406,6 +418,7 @@ final class Favicons {
         if pages[site]?["/"] == nil { pages[site, default: [:]]["/"] = Page(light: ident, seen: 0) }
         save()
         arrived?(site)
+        arrivals.tell()
     }
 
     /// Asks the page which icon it wants to be known by, fetches it, and keeps
@@ -416,7 +429,10 @@ final class Favicons {
     /// follows Search's light or dark look, and a site that swaps its icon
     /// with it from script (GitHub), rather than declaring both, would
     /// otherwise have one look's icon overwrite the other's (#423).
-    func fetch(for tab: Tab, changed: Bool = false) {
+    ///
+    /// `early`: the document is in but the page is still loading. Only an icon
+    /// the page names is asked for; with none yet, nothing is concluded.
+    func fetch(for tab: Tab, changed: Bool = false, early: Bool = false) {
         // An extension's page has nothing to fetch, and its extension may
         // only have finished loading after the tab took its icon from the
         // cache (a tab brought back at launch).
@@ -448,7 +464,7 @@ final class Favicons {
 
         let shy = tab.shy
         let store = tab.store
-        tab.web.evaluateJavaScript(Favicons.probe) { [weak self, weak live] answer, error in
+        tab.web.evaluateJavaScript(Favicons.probe) { [weak self, weak live, weak tab] answer, error in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // Navigation can replace the document before WebKit runs the probe.
@@ -460,6 +476,13 @@ final class Favicons {
                 }
                 // A failed probe can still fall back to the requested site's favicon.ico.
                 let declared = (result?["icons"] as? [[String: String]]) ?? []
+                if early, declared.isEmpty {
+                    self.busy.remove(busyKey)
+                    // The page may have finished meanwhile, and its own ask
+                    // been turned away as this one was under way.
+                    if let tab, !tab.loading { self.fetch(for: tab) }
+                    return
+                }
                 let candidates = Favicons.rank(declared, page: url, dark: dark)
                 Task { await self.download(candidates, site: site, page: page, dark: dark, shy: shy, store: store, live: live) }
             }
@@ -635,6 +658,7 @@ final class Favicons {
             return
         }
         arrived?(site)
+        arrivals.tell()
     }
 
     /// The kinds of picture a site's icon may be. Anything else a site sends

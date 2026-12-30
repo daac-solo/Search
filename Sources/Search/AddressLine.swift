@@ -74,12 +74,100 @@ struct AddressLine: View {
     /// round them, in the window. Test runs only.
     @MainActor static var drawn: (label: CGRect, wants: CGFloat)?
     @MainActor static var drawnLine: CGRect?
+    /// How the line last drew the site, for the bench. Test runs only.
+    @MainActor static var drawnLook: Look?
+
+    /// How the site is drawn. Show only the site centres it, as Arc's line
+    /// above the page; with the column's Arc look on as well, the column's
+    /// line is Arc's pill instead (#2578): the site at the start on a soft
+    /// filled ground, the copy link at the end under the pointer.
+    enum Look: String { case full, centred, pill }
+
+    static func look(siteOnly: Bool, arc: Bool, inColumn: Bool) -> Look {
+        guard siteOnly else { return .full }
+        return arc && inColumn ? .pill : .centred
+    }
+
+    /// Where the words are cut when they don't fit. The site alone (Show
+    /// only the site, Arc's pill) loses its start, never its end: the end is
+    /// the part that says whose site it is, so in a narrow column
+    /// paypal.com.evil.example reads "…evil.example", never "paypal.com…".
+    /// A whole address on the web is cut in its path first (see addressParts);
+    /// any other keeps its middle cut.
+    static func truncation(siteOnly: Bool) -> Text.TruncationMode { siteOnly ? .head : .middle }
+
+    /// The port kept after a host written right to left: its digits otherwise
+    /// join the host's run and read before it. Only in the words drawn.
+    static func portAfterHost(_ shown: String) -> String {
+        let start = shown.range(of: "://")?.upperBound ?? shown.startIndex
+        let end = shown[start...].firstIndex(where: { "/?#".contains($0) }) ?? shown.endIndex
+        guard let colon = shown[start..<end].lastIndex(of: ":") else { return shown }
+        let digits = shown[shown.index(after: colon)..<end]
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return shown }
+        return shown[..<colon] + "\u{200E}" + shown[colon...]
+    }
+
+    /// Keep the scheme and authority ahead of the less useful path.
+    /// These are displayed words, not a new address to navigate to or copy.
+    static func addressParts(_ shown: String) -> (scheme: String, authority: String, rest: String)? {
+        guard let marker = shown.range(of: "://"),
+              ["http", "https"].contains(shown[..<marker.lowerBound].lowercased()) else { return nil }
+        // On the web a backslash ends the site as a slash does.
+        let end = shown[marker.upperBound...].firstIndex(where: { "/?#\\".contains($0) }) ?? shown.endIndex
+        guard end > marker.upperBound else { return nil }
+        return (String(shown[..<marker.upperBound]), String(shown[marker.upperBound..<end]), String(shown[end...]))
+    }
+
+    /// The words without the direction marks they are drawn with, as they
+    /// are read aloud.
+    static func unmarked(_ shown: String) -> String { shown.replacingOccurrences(of: "\u{200E}", with: "") }
+
+    /// A whole web address: all of it; else the site whole and what fits of
+    /// the path; else the site alone, cut at its start: its end is the part
+    /// that says whose site it is.
+    struct Whole: View {
+        let shown: String
+
+        var body: some View {
+            let marked = shown.hasPrefix("\u{200E}")
+            let direction = marked ? "\u{200E}" : ""
+            if let parts = AddressLine.addressParts(marked ? String(shown.dropFirst()) : shown) {
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: shown).fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 0) {
+                        Text(verbatim: direction + parts.scheme + parts.authority)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(verbatim: direction + parts.rest)
+                            .truncationMode(.tail)
+                            .frame(minWidth: 24, idealWidth: 24, maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 0) {
+                        Text(verbatim: direction + parts.scheme)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(verbatim: direction + parts.authority)
+                            .truncationMode(.head)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: AddressLine.unmarked(shown)))
+            }
+        }
+    }
+
+    /// A split pane keeps its own address. The shared line follows the
+    /// page already in view, even before its space takes the keys.
+    var displayedTab: Tab? { tab ?? browser.pageAhead ?? browser.active }
 
     var body: some View {
-        // The tab says when its address changes; the browser only which tab.
-        if let tab = tab ?? browser.active {
-            Shown(browser: browser, prefs: browser.prefs, tab: tab, pane: self.tab != nil,
-                  height: height, trailing: trailing, cardAtEnd: cardAtEnd, towardsWindow: towardsWindow).id(tab.id)
+        SwipeSided(side: browser.aheadDrawn) { _ in
+            ZStack {
+                if let shown = displayedTab {
+                    Shown(browser: browser, prefs: browser.prefs, tab: shown, pane: tab != nil,
+                          height: height, trailing: trailing, cardAtEnd: cardAtEnd, towardsWindow: towardsWindow)
+                        .id(shown.id)
+                        .transition(.opacity)
+                }
+            }
         }
     }
 
@@ -96,6 +184,9 @@ struct AddressLine: View {
         @Environment(\.greys) private var greys
         @State private var frame: CGRect = .zero
         @State private var hovered = false
+        /// The pill's link just copied: a check for a moment, as Arc's.
+        @State private var copied = false
+        @State private var copies = 0
         /// Where the site's room is, for centring it on the window.
         @State private var middle: CGRect = .zero
         /// How wide the site and its link are, in that room.
@@ -115,11 +206,19 @@ struct AddressLine: View {
         /// line around, and its labels read in another order.
         private var shown: String {
             let text = pageURL.map { Address.displayed($0, siteOnly: prefs.siteOnlyAddress && tab.isWeb) } ?? ""
-            return text.allSatisfy(\.isASCII) ? text : "\u{200E}" + text
+            return text.allSatisfy(\.isASCII) ? text : "\u{200E}" + AddressLine.portAfterHost(text)
         }
 
         /// Arc's line: only the site, with no field around it at rest.
         private var bare: Bool { prefs.siteOnlyAddress && tab.isWeb && !address.isEmpty }
+
+        private var look: AddressLine.Look {
+            AddressLine.look(siteOnly: prefs.siteOnlyAddress, arc: prefs.usesArcSidebar, inColumn: !towardsWindow)
+        }
+
+        /// Arc's pill (see Look): only for a web page's site; an empty tab
+        /// or Search's own page keeps the line it had.
+        private var pill: Bool { look == .pill && bare }
 
         /// The words, and dragged out, the page's link (#2447). Nothing to
         /// drag on Search's own pages or in a tab with nothing in it.
@@ -132,11 +231,18 @@ struct AddressLine: View {
         }
 
         private var words: some View {
-            Text(address.isEmpty ? "Search or enter address" : shown)
+            Group {
+                if !bare, AddressLine.addressParts(AddressLine.unmarked(shown)) != nil {
+                    Whole(shown: shown)
+                } else {
+                    Text(address.isEmpty ? "Search or enter address" : shown)
+                        .truncationMode(AddressLine.truncation(siteOnly: bare))
+                        .accessibilityLabel(Text(verbatim: address.isEmpty ? "Search or enter address" : AddressLine.unmarked(shown)))
+                }
+            }
                 .font(.system(size: bare ? 13 : 12, weight: bare ? .medium : .regular))
                 .foregroundStyle(address.isEmpty ? greys.faint : bare || prefs.highContrastText ? Palette.ink : greys.muted)
                 .lineLimit(1)
-                .truncationMode(.middle)
                 // Where it is drawn, for the bench (`columnscroll`). Test runs only.
                 .background {
                     if Store.testing {
@@ -164,12 +270,21 @@ struct AddressLine: View {
             return min(max(shift, -most), most)
         }
 
-        private var editing: Bool { browser.editingInline && (!pane || browser.activeID == tab.id) }
+        private var editing: Bool { browser.editingInline && browser.activeID == tab.id }
 
         var body: some View {
             HStack(spacing: 6) {
                 if editing {
                     AddressField(browser: browser, size: 12)
+                } else if pill {
+                    label
+                    Spacer(minLength: 0)
+                    if let trailing { trailing }
+                    if hovered || copied {
+                        button(copied ? "checkmark" : "link", help: copied ? "Copied" : "Copy Address") { copyFromPill() }
+                            .transition(.opacity)
+                    }
+                    siteCard.opacity(hovered ? 1 : 0.5)
                 } else {
                     // Show only the site, as Arc with Show Full URLs off: the
                     // site centred, a link before it that copies the whole
@@ -194,13 +309,7 @@ struct AddressLine: View {
                     }
                     if let trailing { trailing }
                     // The site card (#1240), for a page on the web.
-                    if tab.isWeb {
-                        button("slider.horizontal.3", help: "Site Settings") {
-                            guard let under = line.view, let from = options.view else { return }
-                            SiteCardPanel.toggle(for: tab, in: browser, under: under, button: from, trailing: cardAtEnd)
-                        }
-                        .background(ViewAnchor(box: options))
-                    }
+                    if tab.isWeb { siteCard }
                 }
             }
             .font(.system(size: 12))
@@ -211,12 +320,20 @@ struct AddressLine: View {
             // With Show only the site, Arc's bare line: the site on the
             // row's own ground, the field's grey only under the pointer
             // and while it's typed in.
-            .background(bare && !editing && !hovered ? .clear : greys.hover,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            // Arc's pill keeps a ground of its own at rest, a shade more
+            // under the pointer.
+            .background(pill && !editing ? greys.hover.opacity(hovered ? 1 : 0.6)
+                         : bare && !editing && !hovered ? .clear : greys.hover,
+                        in: RoundedRectangle(cornerRadius: pill ? 10 : 9, style: .continuous))
+            .animation(.easeOut(duration: 0.15), value: hovered)
+            .animation(.easeOut(duration: 0.15), value: copied)
             .onHover { hovered = $0 }
             .background(ViewAnchor(box: line))
             .contentShape(Rectangle())
             .onTapGesture {
+                // One fading out, or whose space isn't here yet, edits nothing:
+                // the field would be another page's.
+                guard pane || browser.activeID == tab.id else { return }
                 // A split page's line edits that page's address.
                 if pane, browser.activeID != tab.id { browser.focusPane(tab) }
                 // Or over the page, as Arc's (Preferences.floatingAddressOnClick).
@@ -235,7 +352,10 @@ struct AddressLine: View {
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                 frame = $0
-                if Store.testing { AddressLine.drawnLine = $0 }
+                if Store.testing {
+                    AddressLine.drawnLine = $0
+                    AddressLine.drawnLook = pill ? .pill : look == .pill ? .centred : look
+                }
             }
             .onChange(of: editing, initial: true) { _, on in watch(on) }
             .onDisappear { watch(false) }
@@ -261,6 +381,27 @@ struct AddressLine: View {
                     browser.dismiss()
                 }
                 return event
+            }
+        }
+
+        /// The site card's button (#1240).
+        private var siteCard: some View {
+            button("slider.horizontal.3", help: "Site Settings") {
+                guard let under = line.view, let from = options.view else { return }
+                SiteCardPanel.toggle(for: tab, in: browser, under: under, button: from, trailing: cardAtEnd)
+            }
+            .background(ViewAnchor(box: options))
+        }
+
+        /// The whole address copied from the pill, its check shown a moment;
+        /// a second copy meanwhile keeps it up from then.
+        private func copyFromPill() {
+            browser.copyAddress(of: tab)
+            copied = true
+            copies += 1
+            let copy = copies
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                if copy == copies { copied = false }
             }
         }
 

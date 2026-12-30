@@ -32,9 +32,11 @@ final class Float {
     /// Step over the bit you missed, or back to it.
     var onSkip: ((Double) -> Void)?
     var onSkipAd: (() -> Void)?
+    /// To a place in it, in seconds: the line along the bottom edge, dragged.
+    var onSeek: ((Double) -> Void)?
     /// Asked every half second while the window is up, for the line along the
-    /// bottom edge.
-    var onProgress: ((@escaping (Double, Bool, Bool) -> Void) -> Void)?
+    /// bottom edge. How long the video is comes last, nought if it has no end.
+    var onProgress: ((@escaping (Double, Bool, Bool, Double) -> Void) -> Void)?
     /// Asked every half second while the window is up: whether the video
     /// has gone from its page (Isolate.gone), and the window with it.
     var onGone: ((@escaping (Bool) -> Void) -> Void)?
@@ -179,6 +181,32 @@ final class Float {
         if top < edge { return .top }
         return nil
     }
+
+    /// The line along the bottom shares its edge with the resize handle, so
+    /// which way a drag from there sets off says which it is: along the line
+    /// seeks (true), up or down resizes (false). Nil until it has gone far
+    /// enough to tell.
+    nonisolated static func seeks(_ way: CGVector) -> Bool? {
+        guard max(abs(way.dx), abs(way.dy)) >= 3 else { return nil }
+        return abs(way.dx) > abs(way.dy)
+    }
+
+    /// The handle the pointer shows over `point`, for the cursor: nil, the
+    /// arrow. As resizeHandle, but nothing while docked (only a sliver shows,
+    /// and a click brings it back) or on a window too small for its corners.
+    nonisolated static func pointerHandle(at point: NSPoint, in bounds: NSRect, docked: Bool) -> ResizeHandle? {
+        guard !docked, bounds.width > 52, bounds.height > 52 else { return nil }
+        return resizeHandle(at: point, in: bounds)
+    }
+
+    /// The controls' tracking area. Cursor rects only work in the key
+    /// window, and this panel isn't key while you're in a browser window
+    /// (it never takes the keys by itself): coming in from outside, the
+    /// corners showed whatever cursor macOS had left, flickering, or a
+    /// resize arrow that stayed on over the middle (#2573). So the cursor is
+    /// set from the tracking area too, whichever window has the keys.
+    nonisolated static let controlsTracking: NSTrackingArea.Options =
+        [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect]
 
     /// The new window frame for pulling `handle` by `delta` from `was`,
     /// keeping the video's aspect ratio and anchoring the opposite corner or
@@ -343,6 +371,12 @@ final class Float {
             self?.onSkipAd?()
             self?.refreshControls()
         }
+        // Asked again straight after: an answer already on its way is from
+        // before, and would take the line back for half a second.
+        controls.onSeek = { [weak self] seconds in
+            self?.onSeek?(seconds)
+            self?.refreshControls()
+        }
         // Brought up to date as the pointer arrives, being asked for only
         // while it is there.
         controls.onEnter = { [weak self] in self?.refreshControls() }
@@ -397,8 +431,8 @@ final class Float {
 
     /// How far through the video is, and whether it plays, for the controls.
     private func refreshControls() {
-        onProgress? { [weak controls] through, playing, canSkipAd in
-            controls?.progress = through
+        onProgress? { [weak controls] through, playing, canSkipAd, duration in
+            controls?.follow(through, of: duration)
             controls?.playing = playing
             controls?.canSkipAd = canSkipAd
         }
@@ -500,16 +534,25 @@ final class Float {
         var onPlayPause: (() -> Void)?
         var onSkip: ((Double) -> Void)?
         var onSkipAd: (() -> Void)?
+        var onSeek: ((Double) -> Void)?
         var onEnter: (() -> Void)?
 
         var playing = true {
             didSet { pause.image = glyph(playing ? "pause.fill" : "play.fill", 17) }
         }
 
-        /// Nought to one. Drawn as a hairline along the bottom edge.
-        var progress: Double = 0 {
-            didSet { line.through = progress }
+        /// How far through, nought to one, drawn as a hairline along the
+        /// bottom edge. While it is dragged, what the page answers is already
+        /// out of date.
+        func follow(_ through: Double, of duration: Double) {
+            guard !seeking else { return }
+            length = duration
+            line.through = through
         }
+
+        /// How long the video is, in seconds. Nought, a live stream for one,
+        /// and there is nowhere to drag the line to.
+        private var length: Double = 0
 
         var canSkipAd = false {
             didSet { skipAd.isHidden = !canSkipAd }
@@ -524,6 +567,8 @@ final class Float {
         private let skipAd = NSButton()
         private let scrim = CAGradientLayer()
         private let line = Line()
+        /// Where the line is being dragged to, above it.
+        private let time = NSTextField(labelWithString: "")
         private var near = false
         /// Whether the pointer is over the window, where the controls show.
         var isNear: Bool { near }
@@ -561,6 +606,14 @@ final class Float {
 
             line.alphaValue = 0
             addSubview(line)
+            time.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            time.textColor = .white
+            time.alignment = .center
+            time.wantsLayer = true
+            time.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.55).cgColor
+            time.layer?.cornerRadius = 7
+            time.isHidden = true
+            addSubview(time)
             buttons.forEach { $0.alphaValue = 0 }
         }
 
@@ -621,17 +674,32 @@ final class Float {
             addTrackingArea(
                 NSTrackingArea(
                     rect: bounds,
-                    options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                    options: Float.controlsTracking,
                     owner: self
                 )
             )
         }
 
+        /// The cursor for where the pointer is, key window or not (see
+        /// Float.controlsTracking). Left alone mid-resize: the drag keeps
+        /// the cursor it started with.
+        private func pointCursor(_ event: NSEvent) {
+            guard (resizing == nil && !seeking) || NSEvent.pressedMouseButtons == 0 else { return }
+            let at = convert(event.locationInWindow, from: nil)
+            let handle = Float.pointerHandle(at: at, in: bounds, docked: docked != nil)
+            (handle.map(Self.cursor(for:)) ?? .arrow).set()
+        }
+        override func cursorUpdate(with event: NSEvent) { pointCursor(event) }
+        override func mouseMoved(with event: NSEvent) { pointCursor(event) }
+
         override func mouseEntered(with event: NSEvent) {
             fade(to: 1)
             onEnter?()
         }
-        override func mouseExited(with event: NSEvent) { fade(to: 0) }
+        override func mouseExited(with event: NSEvent) {
+            // Dragged past the window's edge, the line stays until it is let go.
+            if !seeking { fade(to: 0) }
+        }
 
         private func fade(to value: CGFloat) {
             near = value > 0
@@ -668,6 +736,10 @@ final class Float {
         private var grab = NSPoint.zero
         private var origin = NSRect.zero
         private var resizing: ResizeHandle?
+        /// Where a press on the line was, until it is known which way it goes
+        /// (see Float.seeks), and whether it turned out to go along it.
+        private var pressedLine: NSPoint?
+        private var seeking = false
 
         private static func cursor(for handle: ResizeHandle) -> NSCursor {
             if #available(macOS 15, *) {
@@ -725,6 +797,7 @@ final class Float {
             grab = NSEvent.mouseLocation
             origin = window.frame
             resizing = Float.resizeHandle(at: convert(event.locationInWindow, from: nil), in: bounds)
+            pressedLine = resizing == .bottom && length > 0 && !line.isHidden ? event.locationInWindow : nil
             keptAt = nil
             if resizing == nil {
                 // Read once a drag, not on every step of it.
@@ -741,6 +814,14 @@ final class Float {
 
         override func mouseDragged(with event: NSEvent) {
             guard let window, !ignoringDrag else { return }
+            if let from = pressedLine {
+                let to = event.locationInWindow
+                guard let along = Float.seeks(CGVector(dx: to.x - from.x, dy: to.y - from.y)) else { return }
+                pressedLine = nil
+                seeking = along
+                if along { resizing = nil }
+            }
+            if seeking { return seek(to: convert(event.locationInWindow, from: nil).x) }
             let now = NSEvent.mouseLocation
             let dx = now.x - grab.x
             let dy = now.y - grab.y
@@ -818,7 +899,28 @@ final class Float {
             if spot != window.frame.origin { glide(to: spot, bouncing: true) }
         }
 
+        /// The line and the time go with the pointer; the video, once it is
+        /// let go.
+        private func seek(to x: CGFloat) {
+            line.through = min(1, max(0, x / max(bounds.width, 1)))
+            time.stringValue = MediaTimeline.clock(line.through * length)
+            let size = time.fittingSize, wide = size.width + 10
+            // Inside the window, and clear of Skip Ad while it is up.
+            let end = (canSkipAd ? skipAd.frame.minX : bounds.width) - 6
+            time.frame = NSRect(x: max(6, min(x - wide / 2, end - wide)), y: 10, width: wide, height: size.height)
+            time.isHidden = false
+        }
+
         override func mouseUp(with event: NSEvent) {
+            pressedLine = nil
+            if seeking {
+                seeking = false
+                time.isHidden = true
+                onSeek?(line.through * length)
+                // Let go outside the window, which the pointer has left already.
+                if let window, !window.frame.contains(NSEvent.mouseLocation) { fade(to: 0) }
+                return
+            }
             guard resizing != nil else {
                 // Let go stretched past an edge: it springs back in, a
                 // little past where it stays, and settles.
@@ -1326,7 +1428,7 @@ extension Browser {
     /// Not in a private tab, which remembers nothing.
     private func groundHost(_ tab: Tab) -> String? {
         guard !tab.shy, let url = tab.pageAddress, ["http", "https"].contains(url.scheme?.lowercased()),
-              prefs.floatsOnLeave || prefs.floatsAway || MeetPiP.applies(url) else { return nil }
+              prefs.floatsOnLeave || prefs.floatsAway || prefs.floatsScrolled || MeetPiP.applies(url) else { return nil }
         return url.host()
     }
 
@@ -1882,6 +1984,156 @@ enum Isolate {
     })();
     """
 
+    /// Shared CSS rules for isolating a marked element (`video` or `iframe`)
+    /// inside a black full-viewport floating container while neutralizing
+    /// ancestor clipping, transforms, and containment.
+    static let baseSheet = """
+    html.office-floating, html.office-floating body {\
+    background:#000 !important; overflow:hidden !important; margin:0 !important}\
+    html.office-floating body > * { visibility:hidden !important }\
+    html.office-floating [data-office-float] {\
+    visibility:visible !important; position:fixed !important;\
+    left:0 !important; top:0 !important; right:0 !important; bottom:0 !important;\
+    width:100vw !important; height:100vh !important;\
+    max-width:none !important; max-height:none !important;\
+    min-width:0 !important; min-height:0 !important; margin:0 !important; padding:0 !important; border:0 !important;\
+    clip-path:none !important; mask:none !important; -webkit-mask:none !important;\
+    transform:none !important; translate:none !important; rotate:none !important; scale:none !important;\
+    opacity:1 !important; z-index:2147483647 !important}\
+    html.office-floating body :has([data-office-float]) {\
+    overflow:visible !important;\
+    transform:none !important; translate:none !important; rotate:none !important; scale:none !important;\
+    filter:none !important; backdrop-filter:none !important; -webkit-backdrop-filter:none !important;\
+    perspective:none !important; contain:none !important; container-type:normal !important;\
+    will-change:auto !important; content-visibility:visible !important;\
+    transition:none !important; animation:none !important;\
+    clip-path:none !important; mask:none !important; -webkit-mask:none !important;\
+    opacity:1 !important}
+    """
+
+    /// Read-only check returning the largest playing video's visible area in
+    /// the frame (0 if none), used to pick the best iframe when multiple
+    /// subframes have played media (#851).
+    static func videoArea(quietly: Bool) -> String {
+        (quietly ? real : "") + """
+        (function () {
+          var videos = document.querySelectorAll('video');
+          var unseen = window.__officeFloatUnseen || function () { return false; };
+          var only = window.__officeFloatOnly;
+          window.__officeFloatOnly = null;
+          var best = 0;
+          for (var i = 0; i < videos.length; i++) {
+            var v = videos[i];
+            if ((v.paused && !unseen(v)) || v.ended || v.readyState < 2) continue;
+            if (only && !only(v)) continue;
+            var b = v.getBoundingClientRect();
+            var area = b.width * b.height;
+            if (area > best) best = area;
+          }
+          return best;
+        })();
+        """
+    }
+
+    /// Host-side companion to `gone` when floating an embedded iframe: true
+    /// after 1 s once the marked iframe is removed or hidden from the host page.
+    static let frameGone = """
+    (function () {
+      if (!document.documentElement.classList.contains('office-floating')) {
+        window.__officeFloatGone = null;
+        return false;
+      }
+      var f = document.querySelector('iframe[data-office-float]');
+      var ok = f && f.isConnected && f.getClientRects().length > 0;
+      if (ok) { window.__officeFloatGone = null; return false; }
+      var was = window.__officeFloatGone;
+      if (!was || was.why !== 'frame-gone') { window.__officeFloatGone = { why: 'frame-gone', since: Date.now() }; return false; }
+      return Date.now() - was.since >= 1000;
+    })();
+    """
+
+    /// Isolate the iframe holding an embedded player (e.g. Google Drive's
+    /// youtube.googleapis.com frame, #851) so the subframe fills the floating
+    /// window while `Isolate.on` isolates the video inside it.
+    static func frameOn(url: String) -> String {
+        let encoded = (try? JSONSerialization.data(withJSONObject: [url]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        let encodedCSS = (try? JSONSerialization.data(withJSONObject: [baseSheet]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        return """
+        (function () {
+          window.__officeFloatOnly = null;
+          var target = (\(encoded))[0] || '';
+          var targetURL = null;
+          try { if (target) targetURL = new URL(target); } catch (e) {}
+          var frames = document.querySelectorAll('iframe');
+          var best = null, bestRank = 0, bestArea = 0;
+          for (var i = 0; i < frames.length; i++) {
+            var f = frames[i];
+            var r = f.getBoundingClientRect();
+            var area = r.width * r.height;
+            if (area <= 0) continue;
+            var rank = 0;
+            try {
+              if (f.contentDocument && f.contentDocument.querySelector('[data-office-float]')) rank = 4;
+            } catch (e) {}
+            if (!rank && target) {
+              var raw = f.getAttribute('src') || f.src || '';
+              if (raw) {
+                try {
+                  var u = new URL(raw, location.href);
+                  if (u.href === target) rank = 3;
+                  else if (targetURL && u.origin === targetURL.origin && u.pathname === targetURL.pathname) rank = 2;
+                  else if (targetURL && u.origin === targetURL.origin) rank = 1;
+                } catch (e) {}
+              }
+            }
+            if (rank > bestRank || (rank === bestRank && rank > 0 && area > bestArea)) {
+              best = f; bestRank = rank; bestArea = area;
+            }
+          }
+          if (!best) return 'none';
+
+          var r = best.getBoundingClientRect();
+          var wait = window.__officeFloatWait;
+          var landing = window.__officeFloatLanding || (wait && wait.landing && !wait.settled);
+          if (!window.__officeFloatHome || window.__officeFloatHome.kind !== 'frame' || !landing) {
+            window.__officeFloatHome = {
+              kind: 'frame',
+              box: [r.left + scrollX, r.top + scrollY, r.width, r.height],
+              size: [best.offsetWidth, best.offsetHeight],
+              wide: innerWidth, high: innerHeight,
+              chat: false
+            };
+          }
+          window.__officeFloatLanding = null;
+          window.__officeFloatWait = null;
+          best.setAttribute('data-office-float', '');
+          var sheet = document.getElementById('office-float');
+          if (!sheet) {
+            sheet = document.createElement('style');
+            sheet.id = 'office-float';
+            (document.head || document.documentElement).appendChild(sheet);
+          }
+          sheet.textContent = (\(encodedCSS))[0]
+            + 'html.office-floating body *:not([data-office-float]):not(:has([data-office-float])) { visibility:hidden !important }';
+          document.documentElement.classList.add('office-floating');
+          if (window.__officeFloatUnwatch) window.__officeFloatUnwatch();
+          clearInterval(window.__officeFloatWatch);
+          var keepRoot = new MutationObserver(function () {
+            var root = document.documentElement;
+            if (!root.classList.contains('office-floating')) root.classList.add('office-floating');
+          });
+          keepRoot.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+          window.__officeFloatUnwatch = function () {
+            keepRoot.disconnect();
+            window.__officeFloatUnwatch = null;
+          };
+          return { floating: true, page: [innerWidth, innerHeight] };
+        })();
+        """
+    }
+
     /// Whether the page has settled where it now is: see `fits` and `off`,
     /// which set what this reads.
     static let settled = "!!(window.__officeFloatWait && window.__officeFloatWait.settled)"
@@ -1921,7 +2173,21 @@ enum Isolate {
         """
     }
 
-    /// Progress, playback and whether this video's ad can be skipped.
+    /// To a place in it, in seconds.
+    static func seek(to seconds: Double) -> String {
+        """
+        (function () {
+          var video = document.querySelector('[data-office-float]')
+            || document.querySelector('video');
+          if (!video) return false;
+          video.currentTime = \(max(0, seconds));
+          return true;
+        })();
+        """
+    }
+
+    /// Progress, playback, whether this video's ad can be skipped, and how
+    /// long it is: nought when it has no end, as a live stream.
     static func controls(skipAdHosts: [String]) -> String {
         let canSkip = skipAdHosts.isEmpty ? "false" : YouTubePiPSkip.floating(hosts: skipAdHosts)
         return """
@@ -1929,8 +2195,8 @@ enum Isolate {
           var video = document.querySelector('[data-office-float]')
             || document.querySelector('video');
           var canSkip = \(canSkip);
-          if (!video || !video.duration || !isFinite(video.duration)) return [0, true, canSkip];
-          return [video.currentTime / video.duration, !video.paused, canSkip];
+          if (!video || !video.duration || !isFinite(video.duration)) return [0, true, canSkip, 0];
+          return [video.currentTime / video.duration, !video.paused, canSkip, video.duration];
         })();
         """
     }
@@ -2006,7 +2272,7 @@ enum Isolate {
             requestAnimationFrame(function () {
               if (root.classList.contains('office-floating')) return;
               var v = video && video.isConnected ? video : document.querySelector('video');
-              if (!v) return;
+              if (!v || v.tagName !== 'VIDEO') return;
               var shown = v.style.display;
               v.style.display = 'none';
               requestAnimationFrame(function () { v.style.display = shown; });

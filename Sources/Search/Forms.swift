@@ -80,7 +80,9 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                       Self.sameOrigin(message.frameInfo.securityOrigin, as: tab.pageAddress) else { return }
                 tab.sentSignIn(
                     user: body["user"] as? String ?? "",
-                    password: body["password"] as? String ?? ""
+                    password: body["password"] as? String ?? "",
+                    updateOnly: body["updateOnly"] as? Bool == true,
+                    newPassword: body["newPassword"] as? Bool == true
                 )
             case "name":
                 guard let tab, let web = message.webView, tab.built === web,
@@ -139,6 +141,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                     break
                 }
                 tab?.fieldFrame = card != nil ? message.frameInfo : nil
+                tab?.fieldVisit = body["visit"] as? String
                 if let rect = body["rect"] as? [String: Double],
                    let x = rect["x"], let y = rect["y"], let w = rect["w"], let h = rect["h"] {
                     // `wide`: a box that is clearly a sign-in's, offered the
@@ -148,11 +151,15 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                     // `wide` then means it says so, rather than a guess.
                     // A box for a detail of your own: what hangs from it is
                     // your card in Contacts, not an account.
+                    let generation = message.frameInfo.isMainFrame && message.webView === tab?.built &&
+                        Self.sameOrigin(message.frameInfo.securityOrigin, as: tab?.pageAddress)
+                        ? body["generate"] as? String : nil
                     tab?.fieldFocused(CGRect(x: x, y: y, width: w, height: h), passwords: body["passwords"] as? Bool ?? true,
                                       name: body["name"] as? Bool ?? false, wide: body["wide"] as? Bool ?? true,
                                       code: body["code"] as? Bool ?? false,
                                       typed: body["typed"] as? String ?? "",
-                                      fill: card.map { .card($0, box: body["box"] as? Int ?? 0) }
+                                      fill: generation.map { .generate($0, needsAccount: body["needsAccount"] as? Bool == true) }
+                                        ?? card.map { .card($0, box: body["box"] as? Int ?? 0) }
                                         ?? (body["contact"] as? String).map { .contact($0, box: body["box"] as? Int ?? 0) })
                 } else {
                     tab?.fieldFocused(nil)
@@ -512,6 +519,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       ['focusin', 'input', 'change'].forEach(function (kind) {
         document.addEventListener(kind, function (e) {
           var box = boxOf(e);
+          if (kind !== 'focusin' && changePick && changePick.fields[0].deref() === box) changePick = null;
           if (passwordBox(box)) {
             if (verificationSecret(box)) {
               touched.delete(box);
@@ -723,7 +731,9 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       }
       function aside(el) {
         if (/^(q|to|cc|bcc|subject)$/.test(((el.name || '') + '').toLowerCase()) || /^(q|to|cc|bcc|subject)$/.test((el.id || '').toLowerCase())) return true;
-        if (/(^|[\\s_\\-\\[])title($|[\\s_\\-\\]])|query|search|recherche|suche|buscar|otp|otc|one-time|captcha|code|coupon|promo|voucher|gift|recipient|destinataire|comment|message|description|project|projet/.test(words(el))) return true;
+        var said = words(el);
+        if (/(^|[\\s_\\-\\[])title($|[\\s_\\-\\]])|query|search|recherche|suche|buscar|otp|otc|one-time|captcha|coupon|promo|voucher|gift|recipient|destinataire|comment|message|description|project|projet/.test(said)) return true;
+        if (said.indexOf('code') >= 0 && !namesUser(said)) return true;
         return !!(el.closest && el.closest('[role="search"], [role="combobox"] input, form[role="search"]'))
           || (el.getAttribute('role') || '') === 'combobox' && !vouched(el);
       }
@@ -746,6 +756,19 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           return said.length <= 40 ? said.toLowerCase() : '';
         }
         return '';
+      }
+      // Words for a user name outright, beside a code that is somebody's own.
+      // A broker's sign-in asks for "Client Code/ User Name" in a box with no
+      // name of its own (#2831): "code" there is the client's, not one to
+      // check. Not a code sent to a user name ("Enter the code for your user
+      // name"), nor a country's or a promotion's beside one: unless it says
+      // whose code it is, a box that says code is taken for a code's.
+      var userName = /(user|login)[\\s_\\-]?(name|id)(?![a-z])|benutzername|nutzername|gebruikersnaam|nom d.utilisateur|nombre de usuario|nome (de )?(usu[a\\u00e1]rio|utilizador|utente)/;
+      var ownCode = /(client|customer|member|employee|staff|dealer|broker|branch|agent|agency|trading|company|student|school|kunden?|klant|mitarbeiter|personeels|medewerkers?)([\\s_\\-]|.s )?code|code[\\s_\\-]+(du |de l.|d.|de |del |do |da )?(client|adh[e\\u00e9]rent|agent|agence|employ[e\\u00e9])/;
+      var sentCode = /(^|[^a-z])(sent|send|sms|text(ed)?|digits?|envoy[e\\u00e9]e?|gesendet|verzonden|enviado|inviato)([^a-z]|$)/;
+      function namesUser(said) {
+        return userName.test(said) && ownCode.test(said) && !sentCode.test(said)
+          && !codeWords.test(said) && !saysCodeAbroad(said) && !otherCode.test(said);
       }
       // A form, or a page, that is clearly about something else.
       var otherForm = /project|projet|title|titre|descri|comment|message|compose|reply|(?<!e-?mail[\\s_\\-]?)address|adresse|coupon|promo|newsletter|subscri|abonn|checkout|cart|basket|panier|shipping|billing|payment|paiement|search|contact|feedback|survey|invite|share/;
@@ -923,7 +946,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         if (saysCode(el) || cells(el)) return true;
         if (elsewhere(el) || vouched(el) || (el.type || '').toLowerCase() === 'email') return false;
         var said = words(el);
-        if (otherCode.test(said)) return false;
+        if (otherCode.test(said) || namesUser(said)) return false;
         var scope = el.form || (el.closest && el.closest('form')) || document;
         // Not what a form's address asks: that is often a long random token.
         if (otherForm.test(about(scope).split('?')[0]) || otherPage.test(location.pathname.toLowerCase())) return false;
@@ -1313,8 +1336,86 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         if (!isFrame(a)) return null;
         return formsOf(a) || false;
       }
+      // Keep a pick tied to the original controls, even if the page
+      // replaces the form between focus and the click on the suggestion.
+      var generation = null;
+      // A change has one current password followed by one or two new
+      // passwords. Never infer which one to replace from position alone.
+      function changeFields(fields) {
+        return fields.length >= 2 && fields.length <= 3 &&
+          tokens(fields[0]).includes('current-password') && !newPassword(fields[0]) &&
+          fields.slice(1).every(b => newPassword(b) && !tokens(b).includes('current-password'));
+      }
+      // Only an explicit Apple pick in this form can supply a missing
+      // username. Keep no password here, and forget the pick on an edit.
+      var changePick = null;
+      function pickedName(fields) {
+        if (!changePick || changePick.form.deref() !== fields[0].form ||
+            fields.length !== changePick.fields.length ||
+            !fields.every((b, i) => b === changePick.fields[i].deref())) return '';
+        return changePick.user;
+      }
+      document.addEventListener('reset', function (e) {
+        if (changePick && changePick.form.deref() === e.target) changePick = null;
+      }, true);
+      function accountName(box) {
+        var name = nameBefore(box);
+        if (name) return name;
+        // Signed-in pages often keep the username in a hidden control.
+        var names = Array.from(box.form.elements).filter(b =>
+          b.type === 'hidden' && tokens(b).includes('username') && b.value.trim());
+        return names.length === 1 ? names[0] : null;
+      }
+      function generationFields(box) {
+        if (framed || location.protocol !== 'https:' || !box || box.type !== 'password' ||
+            !box.form || !newPassword(box) || forPasskeys(box)) return null;
+        if (box.form.action && !box.form.action.startsWith('https:')) return null;
+        var fields = Array.from(box.form.elements).filter(b => b.type === 'password');
+        var changing = changeFields(fields);
+        if (changing) fields = fields.slice(1);
+        else if (fields.some(b => tokens(b).includes('current-password'))) return null;
+        if (fields[0] !== box || fields.length > 2 || !fields.every(acceptsGenerated)) return null;
+        return { fields: fields, needsAccount: changing && !accountName(box)?.value.trim() };
+      }
+      function acceptsGenerated(b) {
+        // SecCreateSharedWebCredentialPassword returns four groups of three.
+        // Leave custom password rules we cannot meet to the user.
+        return b.isConnected && b.type === 'password' && !b.matches(':disabled') && !b.readOnly &&
+          !b.value && !tokens(b).includes('current-password') && !verificationSecret(b) && shown(b) &&
+          b.minLength <= 15 && (b.maxLength < 0 || b.maxLength >= 15) && !b.getAttribute('passwordrules');
+      }
+      function generationFor(box) {
+        var target = generationFields(box);
+        if (!target) return null;
+        var fields = target.fields, needsAccount = target.needsAccount;
+        if (generation && generation.needsAccount === needsAccount &&
+            generation.form.deref() === box.form && fields.length === generation.fields.length &&
+            fields.every((b, i) => b === generation.fields[i].deref())) return generation;
+        return { id: crypto.randomUUID(), fields: fields.map(remember), form: remember(box.form), needsAccount: needsAccount };
+      }
       window.__officeForms = {
-        fill: function (user, password) {
+        generate: function (id, password) {
+          var target = generation, box = active();
+          if (!target || target.id !== id || generationFor(box) !== target) return false;
+          var fields = target.fields.map(ref => ref.deref());
+          // Check the pattern on a detached control before touching either field.
+          for (var b of fields) {
+            if (!b.pattern) continue;
+            var probe = document.createElement('input');
+            probe.type = 'password'; probe.pattern = b.pattern; probe.value = password;
+            if (probe.validity.patternMismatch) return false;
+          }
+          generation = null;
+          for (var b of fields) {
+            // Input handlers may move focus, replace or reveal the next field.
+            if (active() !== box || b.form !== target.form.deref() || !acceptsGenerated(b)) return false;
+            keepSecret(b);
+            touch(b);
+            put(b, password);
+          }
+          return true;
+        },
+        fill: function (user, password, apple) {
           var frame = inFrame();
           if (frame === false) return false;
           if (frame) return frame.fill(user, password);
@@ -1326,6 +1427,12 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           keepSecret(both.pass);
           touch(both.pass);
           put(both.pass, password);
+          if (apple && user && !framed && both.pass.form && !both.user) {
+            var fields = Array.from(both.pass.form.elements).filter(b => b.type === 'password');
+            if (changeFields(fields) && fields[0] === both.pass) {
+              changePick = { user: user, fields: fields.map(remember), form: remember(both.pass.form) };
+            }
+          }
           return true;
         },
         // The name alone, into a first step's box: there is no password
@@ -1453,29 +1560,43 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         // is read only once nothing is left to see (the page hid the form).
         var box = lastTyped?.deref();
         if (box && box.isConnected && (!both || (box !== both.pass && shown(box)))) both = typedPair() || both;
+        // Filling or correcting the current password last must not offer
+        // the old value for storage. Use the new one only when confirmed.
+        if (both && both.pass.form && (newPassword(both.pass) || tokens(both.pass).includes('current-password'))) {
+          var fields = Array.from(both.pass.form.elements).filter(b => b.type === 'password');
+          if (fields.includes(both.pass) && changeFields(fields)) {
+            var fresh = fields[1];
+            if (!touched.has(fresh) || !fresh.value || verificationSecret(fresh) ||
+                (fresh !== both.pass && shown(both.pass) && !shown(fresh)) ||
+                (fields[2] && fields[2].value !== fresh.value)) return null;
+            var name = accountName(fresh);
+            if (!name?.value.trim()) return { pass: fresh, updateOnly: true, picked: pickedName(fields) };
+            return { user: name, pass: fresh };
+          }
+          if (newPassword(both.pass) && !both.user) both.user = accountName(both.pass);
+        }
         return both;
       }
-      function snapshot() {
-        var both = sentPair();
+      function snapshot(both = sentPair()) {
         if (!both || !both.pass.value || !touched.has(both.pass)) return null;
-        return { user: both.user ? both.user.value : '', password: both.pass.value, at: Date.now() };
+        return { user: both.user ? both.user.value : both.picked || '', password: both.pass.value,
+          updateOnly: !!both.updateOnly, newPassword: newPassword(both.pass), at: Date.now() };
       }
-      function say(user, password) {
+      function say(entry) {
         offered = Date.now();
-        window.webkit.messageHandlers.officeForms.postMessage({ kind: 'submit', user: user, password: password });
+        window.webkit.messageHandlers.officeForms.postMessage({ kind: 'submit', user: entry.user,
+          password: entry.password, updateOnly: entry.updateOnly, newPassword: entry.newPassword });
       }
       function offer() {
         if (framed) return;
         var held = early;
         early = null;
-        var both = sentPair();
-        // Only a password that was typed or filled in: one the page put
-        // there by itself is not a sign-in going out.
-        if (both && both.pass.value && touched.has(both.pass)) return say(both.user ? both.user.value : '', both.pass.value);
+        var both = sentPair(), entry = snapshot(both);
+        if (entry) return say(entry);
         // The sign-in was there when its button was pressed, and the page's
         // own click took it away before this looked: a spinner in the
         // form's place, the form hidden while the request is out.
-        if (held && Date.now() - held.at < 1500) return say(held.user, held.password);
+        if (held && Date.now() - held.at < 1500) return say(held);
         if (both) return;
         var box = named();
         var name = box ? box.value.trim() : '';
@@ -1603,6 +1724,10 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       // filled, not under every box after it on the page. Within one form,
       // from the name to the password, it stays away.
       var hungFrom = null;
+      // The caret's stay in that box: a new one each time it comes to a box,
+      // the same through scrolls, clicks and a focus said again. What Escape
+      // put away stays away for that long.
+      var visit = '';
       // A box the page says takes a passkey: autocomplete="username webauthn".
       function forPasskeys(el) {
         return !!(el && (el.tagName || '').toLowerCase() === 'input' &&
@@ -1678,6 +1803,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         if (scrolled !== true || judged.el !== el) {
           var seen = judge(el, judged.el === el && judged.verdict);
           var coded = !seen && codeBox(el);
+          generation = !seen && !coded ? generationFor(el) : null;
           var c = !sameSiteFrame && !seen && !coded ? cardsOn() : null;
           var card = c ? c.verdict(el) : null;
           // What is in the box as the caret comes to it (a name the page
@@ -1708,13 +1834,13 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         var passwords = !!verdict;
         var name = !!(verdict && verdict.name);
         var wide = code ? judged.sure : !verdict || verdict.wide;
-        if (passwords || code || contact || card || forPasskeys(el)) {
+        if (passwords || generation || code || contact || card || forPasskeys(el)) {
           var r = el.getBoundingClientRect(), at = framed ? (sameSiteFrame ? { x: 0, y: 0 } : offset()) : { x: 0, y: 0 };
           if (at && r.width > 0 && r.height > 0) rect = { x: r.left + at.x, y: r.top + at.y, w: r.width, h: r.height };
         }
         var typing = editable(el);
         // What is in the name box so far: the list keeps only the accounts
-        // whose name starts with it. Capped, as no account's name is longer.
+        // whose name has it. Capped, as no account's name is longer.
         // Judged a name box when the caret came, it is checked again before
         // anything is said: one box can be a sign-in's name step and then its
         // password step without the caret leaving it.
@@ -1731,12 +1857,15 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           if (sameSiteFrame) clearMsg.ancestors = frameAncestors;
           window.webkit.messageHandlers.officeForms.postMessage(clearMsg);
         }
+        if (rect && hungFrom !== el) visit = Math.random().toString(36).slice(2);
         hungFrom = rect ? el : null;
         var msg = {
           kind: 'focus',
           typing: typing,
           rect: rect,
           passwords: passwords,
+          generate: generation && generation.id,
+          needsAccount: !!(generation && generation.needsAccount),
           name: name,
           wide: wide,
           code: code,
@@ -1744,7 +1873,8 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           contact: contact,
           card: card,
           box: card ? cards.idOf(el) : contact ? boxId(el) : null,
-          typed: typed
+          typed: typed,
+          visit: visit
         };
         if (sameSiteFrame) msg.ancestors = frameAncestors;
         else if (!framed && !rect && isFrame(el)) msg.inChildFrame = true;
@@ -1794,6 +1924,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       // into a password's as the first letter comes (its type, its dots)
       // would otherwise have that letter said.
       document.addEventListener('input', function (e) {
+        if (generation && boxOf(e) === judged.el) { caret(); return; }
         if (!e.isTrusted || !judged.named || boxOf(e) !== judged.el) return;
         var el = judged.el;
         if (secretBox(el)) { judged.named = false; judged.typed = ''; caret(true); return; }

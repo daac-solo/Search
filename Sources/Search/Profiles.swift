@@ -87,6 +87,7 @@ final class Profiles: ObservableObject {
     }
 
     private func write() {
+        Spaces.forgetCached()
         let snapshot = list
         // A list with only Personal, named as it always was, is no file at all.
         if snapshot.count == 1, snapshot[0] == .personal {
@@ -225,12 +226,14 @@ final class Profiles: ObservableObject {
         }
         for browser in Browsers.all where browser.profileID == id { Browsers.discard(browser) }
         OneWindow.tidy()
+        SidePanelPages.shared.forgetKept()
         let all = Spaces.read()
         let gone = all.filter { $0.profileID == id }
         Spaces.write(all.filter { $0.profileID != id })
         for space in gone {
             Session.erase(space: space.id, .forGood)
             Pins.forget(space.id)
+            Twins.forget(space.id)
             // A space with sign-ins of its own has a store of its own.
             if space.sharesSignIns != true { Spaces.erase(space.id) }
         }
@@ -243,12 +246,14 @@ final class Profiles: ObservableObject {
         Profiles.histories.removeValue(forKey: id)?.retire()
         Profiles.bookmarkLists.removeValue(forKey: id)?.retire()
         Archive.forget(profile: id)
+        ClosedWindows.forget(profileID: id)
         // Never opened this run: their files go all the same.
         for name in ["history-\(id.uuidString).json", "bookmarks-\(id.uuidString).json"] {
             Disk.remove(Store.file(name))
         }
         Shared.forgetDownloadAddresses(of: id)
         Loot.forget(profile: id)
+        Shared.fetches.forgetGauge(of: id)
         Store.settings.removeObject(forKey: "space.current.\(id.uuidString)")
         list.removeAll { $0.id == id }
         write()

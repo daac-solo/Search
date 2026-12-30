@@ -168,7 +168,7 @@ enum AddressCommand: Equatable {
     /// there is nothing found to step through, or they are shortcut-only.
     private static let unoffered: Set<String> = [
         "file.openAddress", "edit.findNext", "edit.findPrevious", Command.recentTabs, "tabs.search",
-        Command.downloadsPanel,
+        Command.downloadsPanel, Command.extensions,
     ]
     /// Those the menu greys out without a web page in front.
     private static let needsPage: Set<String> = [
@@ -181,7 +181,7 @@ enum AddressCommand: Equatable {
         "view.reader": "reader view", "tabs.mute": "mute", "view.float": "picture in picture pip",
         "view.inspector": "devtools developer tools", "bookmarks.add": "bookmark", "view.hide": "zapper",
         "view.style": "boost css", "view.developerMode": "dev localhost cache inspector",
-        "tabs.sleep": "discard suspend hibernate",
+        "tabs.sleep": "discard suspend hibernate", "view.look": "light theme appearance",
     ]
 
     /// A menu command, offered only where the menu has it, and enabled.
@@ -201,6 +201,7 @@ enum AddressCommand: Equatable {
         if Command.styles.contains(id), !prefs.sitesStyles || browser.active?.shy == true { return false }
         if id == "view.sitePanel", !prefs.sitesInPanel { return false }
         if id == "tabs.pinRow", !prefs.showsPinRows { return false }
+        if id == "tabs.pinHome", browser.active?.awayFromPin != true { return false }
         if id == "tabs.sleep", browser.activeSplit != nil { return false }
         if id == "tabs.backHistory", browser.active?.pages(back: true).isEmpty != false { return false }
         if id == "tabs.forwardHistory", browser.active?.pages(back: false).isEmpty != false { return false }

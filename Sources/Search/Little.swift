@@ -74,8 +74,9 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         // (WebKit hands it the opener's configuration), whatever space the
         // browser's window shows by now; a lifted tab has its row's.
         let opener = lifted ? nil : tab.opener.flatMap(holding)
+        let over = front && !Store.testing && !lifted && StayBehind.overFullScreenApp()
         let little = LittleWindow(tab: tab, browser: browser, space: space,
-                                  loaded: space ?? opener?.loadedSpace ?? browser.spaceID)
+                                  loaded: space ?? opener?.loadedSpace ?? browser.spaceID, overFullScreen: over)
         little.lifted = lifted
         little.liftedSpace = lifted ? browser.spaceID : nil
         // A tab from the row has its own history: back from its first page
@@ -97,6 +98,9 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         // `behavior`), never a switch to the desktop Search last had.
         OneWindow.onActiveSpace(little.window, after: nil) { little.window.makeKeyAndOrderFront(nil) }
         little.came(over: StayBehind.takeCameOver())
+        // It has the keys already, with the app in full screen still the app
+        // in front: making Search that is what switches desktops.
+        if over { return }
         // Asked again if the app in front didn't hand the front over: the
         // address field from any app is a panel that never made Search the
         // app in front, so a plain activate() left the window behind (#1494).
@@ -202,6 +206,9 @@ final class LittleWindow: NSObject, NSWindowDelegate {
     /// The last one brought forward on a test run, which never puts one
     /// on a screen — for the bench.
     private(set) static var fronted: Tab.ID?
+
+    /// The last one ⌘P printed on a test run, which shows no print sheet.
+    private(set) static var printed: Tab.ID?
 
     /// In front, with the keys, as a click on it would leave it.
     func front() {
@@ -335,16 +342,41 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         })
     }
 
-    private init(tab: Tab, browser: Browser, space: UUID?, loaded: UUID) {
+    /// Over another app in full screen, a panel that doesn't activate
+    /// Search, as the address field from any app and the floating video
+    /// are: macOS lets only such a panel of an app with a Dock icon onto
+    /// another app's full-screen desktop. A plain window, whatever its
+    /// collection behavior, opened on another desktop and took you there
+    /// (reported by email, twice). Anywhere else, a plain window as before.
+    static func make(overFullScreen: Bool) -> NSWindow {
+        let frame = NSRect(x: 0, y: 0, width: 900, height: 640)
+        let style: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
+        guard overFullScreen else {
+            return NSWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
+        }
+        // Said as it is made: macOS doesn't take the style in later.
+        let panel = OverPanel(contentRect: frame, styleMask: style.union(.nonactivatingPanel), backing: .buffered, defer: false)
+        panel.isFloatingPanel = false
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.isExcludedFromWindowsMenu = false
+        return panel
+    }
+
+    private final class OverPanel: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { true }
+        // A panel closes on Escape by itself; the page has it first here
+        // (see take).
+        override func cancelOperation(_ sender: Any?) {}
+    }
+
+    private init(tab: Tab, browser: Browser, space: UUID?, loaded: UUID, overFullScreen: Bool = false) {
         self.tab = tab
         self.browser = browser
         self.chosenSpace = space
         self.loadedSpace = loaded
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
-            backing: .buffered, defer: false
-        )
+        window = Self.make(overFullScreen: overFullScreen)
         super.init()
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -447,8 +479,15 @@ final class LittleWindow: NSObject, NSWindowDelegate {
     /// menus, they acted on the browser's tab, in a window behind this one
     /// or none, and said so there if anywhere. Everything else is the page's.
     func take(_ event: NSEvent) -> Bool {
+        // Handle the toggle before spacesKey dismisses the menu on a modified key.
+        let combo = KeyCombo(event: event)
+        if combo == LittleSpaces.shortcut, LittleSpaces.shortcutAvailable,
+           !OpenInPill.choices(home: home).others.isEmpty {
+            if !event.isARepeat { spaces.toggle() }
+            return true
+        }
         if spaces.open, spacesKey(event) { return true }
-        if let combo = KeyCombo(event: event) {
+        if let combo {
             let keys = ShortcutStore.shared
             if combo == keys.key(for: "tabs.copyAddress") { copy(markdown: false); return true }
             if combo == keys.key(for: "tabs.copyMarkdown") { copy(markdown: true); return true }
@@ -479,6 +518,10 @@ final class LittleWindow: NSObject, NSWindowDelegate {
             // in the window behind this one.
             if combo == keys.key(for: "tabs.next") { step(1); return true }
             if combo == keys.key(for: "tabs.previous") { step(-1); return true }
+            if let id = Self.pageCommands.first(where: { combo == keys.key(for: $0) }) {
+                if !event.isARepeat { run(id) }
+                return true
+            }
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.shortcutCharacters
@@ -538,6 +581,73 @@ final class LittleWindow: NSObject, NSWindowDelegate {
             return true
         }
         return false
+    }
+
+    /// The rest of the page's commands, which the menus ran on the browser
+    /// window's tab behind this one (#2548): ⇧⌘W closed that window with
+    /// all its tabs, ⌘P printed its page, ⇧⌘V loaded the clipboard there.
+    /// Here they are this page's, from their keys and from the menu bar
+    /// (Browser.littleInFront). Find, Duplicate and Float have nowhere to
+    /// go in a small window, and do nothing rather than act behind it.
+    static let pageCommands = [
+        "file.closeWindow", "file.print", "file.savePage", "file.exportPDF",
+        "edit.copyCleanLink", "tabs.pasteAndGo", "tabs.mute", "view.reader",
+        "view.dusk", "bookmarks.add", "edit.find", "tabs.duplicate", "view.float",
+    ]
+
+    /// One of them on this page.
+    func run(_ id: String) {
+        switch id {
+        case "file.closeWindow":
+            window.performClose(nil)
+        case "file.print":
+            guard tab.isWeb else { return NSSound.beep() }
+            // A test run has no one to cancel the sheet: which page, said.
+            guard !Store.testing else { return LittleWindow.printed = tab.id }
+            Browser.printing(tab.web).runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+        case "file.savePage":
+            browser?.savePage(tab)
+        case "file.exportPDF":
+            browser?.exportPDF(tab)
+        case "edit.copyCleanLink":
+            guard let url = tab.address else { return NSSound.beep() }
+            CleanLink.copy(url)
+            note.say("Clean link copied")
+        case "tabs.pasteAndGo":
+            pasteAndGo()
+        case "tabs.mute":
+            // An empty handler, not nil: see Tab.discard (#1031).
+            tab.web.pauseAllMediaPlayback {}
+            Store.interacted(with: tab.web)
+            note.say("Paused")
+        case "view.reader":
+            tab.toggleReader { [weak self] worked in
+                if !worked { self?.note.say("Nothing to read on this page") }
+            }
+        case "view.dusk":
+            guard let browser, browser.canDusk(tab) else { return NSSound.beep() }
+            browser.dusk(!tab.dusked, tab)
+        case "bookmarks.add":
+            // No card to edit it on here: said, as with the bookmarks door hidden.
+            guard let said = browser?.bookmarkWithoutCard(tab) else { return NSSound.beep() }
+            note.say(said)
+        default:
+            NSSound.beep()
+        }
+    }
+
+    /// ⇧⌘V as in the browser's window: while you type it pastes without
+    /// formatting, never loading the clipboard over what you're typing in;
+    /// otherwise the place, or a search, in this page.
+    private func pasteAndGo() {
+        if tab.typing || tab.built?.inputContext != nil || window.firstResponder is NSTextView {
+            _ = window.firstResponder?.tryToPerform(#selector(NSTextView.pasteAsPlainText(_:)), with: nil)
+            return
+        }
+        guard let text = NSPasteboard.general.string(forType: .string),
+              let url = browser?.destination(for: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return NSSound.beep() }
+        tab.go(to: url)
     }
 
     /// While the list of other spaces is out: Escape puts it away, the
@@ -793,7 +903,8 @@ struct LittleView: View {
                 if let cards { CardsOverPage(browser: cards, tab: tab.id) }
                 // A page that never came says so, with Try again, as in a tab.
                 if let failure = tab.failure {
-                    Trouble(message: failure) { tab.reload() }
+                    Trouble(message: failure, address: tab.failedAt ?? tab.address,
+                            back: tab.canGoBack ? { tab.back() } : nil) { tab.reload() }
                         .transition(.opacity)
                 }
                 Swiping(pulling: tab.pulling)
@@ -1036,7 +1147,8 @@ struct OpenInPill: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 ? .more : (hovering == .more ? nil : hovering) }
-                .help("Open in Another Space")
+                .help(LittleSpaces.shortcutAvailable
+                      ? "Open in Another Space   \(LittleSpaces.shortcut.display)" : "Open in Another Space")
             }
             .fixedSize()
             .modifier(LittleGlass.Capsuled())
@@ -1054,6 +1166,11 @@ struct OpenInPill: View {
 /// whose Escape puts it away before it would close the window.
 @MainActor
 final class LittleSpaces: ObservableObject {
+    static let shortcut = KeyCombo("o", shift: true)
+    static var shortcutAvailable: Bool {
+        ShortcutStore.shared.customCommand(on: shortcut) == nil
+    }
+
     @Published var open = false
     @Published var marked: UUID?
 

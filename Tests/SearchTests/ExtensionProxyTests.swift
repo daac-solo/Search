@@ -13,7 +13,9 @@ final class ExtensionProxyTests: XCTestCase {
     func testPACAnswersAreReadInOrderAndWhatCantBeFollowedIsSkipped() {
         XCTAssertEqual(ProxyRoute.parse(pac: "PROXY 127.0.0.1:8080; SOCKS5 proxy.example:1080; DIRECT"),
                        [.http("127.0.0.1", 8080), .socks5("proxy.example", 1080), .direct])
-        XCTAssertEqual(ProxyRoute.parse(pac: "HTTPS secure.example:443; PROXY [::1]:3128"), [.http("::1", 3128)])
+        XCTAssertEqual(ProxyRoute.parse(pac: "HTTPS secure.example:90; PROXY [::1]:3128"),
+                       [.https("secure.example", 90), .http("::1", 3128)])
+        XCTAssertEqual(ProxyRoute.parse(pac: "HTTPS secure.example"), [.https("secure.example", 443)])
         XCTAssertEqual(ProxyRoute.parse(pac: "SOCKS socks.example"), [.socks5("socks.example", 1080)])
         XCTAssertEqual(ProxyRoute.parse(pac: "QUIC q.example:443"), [], "nothing usable is no way out, not direct")
         XCTAssertEqual(ProxyRoute.parse(pac: "PROXY bad:port"), [])
@@ -27,10 +29,6 @@ final class ExtensionProxyTests: XCTestCase {
 
     func testWhatCantBeFollowedIsRefusedWhenSet() {
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["url": "https://example.com/proxy.pac"]]))
-        XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["data": "function FindProxyForURL() { return \"DIRECT\"; }"]]),
-                             "no PAC script is run yet") { error in
-            XCTAssertTrue(error.localizedDescription.contains("PAC"))
-        }
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": ["singleProxy": ["scheme": "quic", "host": "q"]]]))
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [:]]))
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "nonsense"]))
@@ -42,7 +40,25 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": ["singleProxy": ["host": "a b@c/d", "port": 80]]]))
         // One usable and one not: refused, not half followed.
         XCTAssertThrowsError(try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
-            "proxyForHttp": ["host": "h.example", "port": 3128], "proxyForHttps": ["scheme": "https", "host": "s.example", "port": 443]]]))
+            "proxyForHttp": ["host": "h.example", "port": 3128], "proxyForHttps": ["scheme": "socks4", "host": "s.example", "port": 1080]]]))
+    }
+
+    /// chrome.proxy.settings.get's levelOfControl while another extension
+    /// holds the proxy: one installed later may take over, as in Chrome.
+    @available(macOS 15.4, *)
+    func testOneInstalledLaterMayTakeTheProxyOver() {
+        let order = ["tailchrome", "nordvpn"]
+        XCTAssertFalse(ExtensionShims.heldAbove("nordvpn", by: "tailchrome", order: order))
+        XCTAssertTrue(ExtensionShims.heldAbove("tailchrome", by: "nordvpn", order: order))
+        XCTAssertFalse(ExtensionShims.heldAbove("a", by: "a", order: ["a"]))
+        XCTAssertFalse(ExtensionShims.heldAbove("a", by: nil, order: ["a"]))
+    }
+
+    func testAnHTTPSProxyIsFollowed() throws {
+        let rules = try XCTUnwrap(ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["scheme": "https", "host": "s.example"]]]))
+        guard case .fixed(let single, _, _, _, _) = rules.kind else { return XCTFail() }
+        XCTAssertEqual(single, .https("s.example", 443))
     }
 
     /// What chrome.proxy.settings.set keeps: a well-formed fixed_servers,
@@ -54,7 +70,7 @@ final class ExtensionProxyTests: XCTestCase {
             XCTAssertNoThrow(try ExtensionProxyRules.checkWhenSet(["mode": mode]), mode)
         }
         XCTAssertNoThrow(try ExtensionProxyRules.checkWhenSet(nil))
-        XCTAssertThrowsError(try ExtensionProxyRules.checkWhenSet(["mode": "pac_script", "pacScript": ["data": "x"]]))
+        XCTAssertThrowsError(try ExtensionProxyRules.checkWhenSet(["mode": "pac_script", "pacScript": ["url": "https://example.com/proxy.pac"]]))
         XCTAssertThrowsError(try ExtensionProxyRules.checkWhenSet(["mode": "fixed_servers", "rules": ["singleProxy": ["host": "p.example", "port": 0]]]))
     }
 
@@ -84,10 +100,24 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertEqual(connect.host, "example.com")
         XCTAssertEqual(connect.port, 443)
         XCTAssertEqual(connect.url, "https://example.com/")
+        XCTAssertNil(connect.forward)
         let v6 = try XCTUnwrap(ExtensionProxyRelay.Head.read(Data("CONNECT [fd7a:115c:a1e0::1]:8443 HTTP/1.1\r\n\r\n".utf8)))
         XCTAssertEqual(v6.host, "fd7a:115c:a1e0::1")
         XCTAssertEqual(v6.url, "https://[fd7a:115c:a1e0::1]:8443/")
-        XCTAssertNil(ExtensionProxyRelay.Head.read(Data("GET http://nas.local:8080/a HTTP/1.1\r\n\r\n".utf8)), "CONNECT only")
+        let plain = try XCTUnwrap(ExtensionProxyRelay.Head.read(Data(
+            "GET http://nas.local:8080/a?b=1 HTTP/1.1\r\nHost: nas.local:8080\r\nProxy-Connection: keep-alive\r\n\r\n".utf8)))
+        XCTAssertEqual(plain.url, "http://nas.local:8080/a?b=1")
+        XCTAssertEqual(String(decoding: try XCTUnwrap(plain.forward), as: UTF8.self),
+                       "GET /a?b=1 HTTP/1.1\r\nHost: nas.local:8080\r\nConnection: close\r\n\r\n",
+                       "origin form, the Proxy- headers left behind, one request per connection")
+        let kept = try XCTUnwrap(ExtensionProxyRelay.Head.read(Data(
+            "GET http://h/ HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n".utf8)))
+        XCTAssertEqual(String(decoding: try XCTUnwrap(kept.forward), as: UTF8.self),
+                       "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", "a kept-alive connection could carry a request for another host")
+        let socket = try XCTUnwrap(ExtensionProxyRelay.Head.read(Data(
+            "GET http://h/ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".utf8)))
+        XCTAssertEqual(String(decoding: try XCTUnwrap(socket.forward), as: UTF8.self),
+                       "GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", "an upgrade keeps its connection")
         XCTAssertNil(ExtensionProxyRelay.Head.read(Data("GET / HTTP/1.1\r\n\r\n".utf8)))
         // The host asked for is a name or an address, as a proxy's is, and
         // no port is swapped for another.
@@ -261,6 +291,166 @@ final class ExtensionProxyTests: XCTestCase {
         XCTAssertTrue(status.contains("502"), status)
     }
 
+    /// The relay asks the PAC script, across the process line, for each
+    /// connection: one host to the proxy, another to a port that refuses.
+    func testThePACScriptPicksTheWayForEachConnection() async throws {
+        let echo = try await echo()
+        let proxy = try await signedProxy(to: echo.port, seen: Counter())
+        let relay = ExtensionProxyRelay()
+        relay.rules = try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["data": """
+            function FindProxyForURL(url, host) {
+              return host === "blocked.example" ? "PROXY 127.0.0.1:1" : "PROXY 127.0.0.1:\(proxy.port)";
+            }
+            """, "mandatory": true]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+        var (status, _) = try await ping(through: port, to: "example.com:443", signIn: signIn(relay))
+        XCTAssertTrue(status.contains("407"), status)
+        (status, _) = try await ping(through: port, to: "blocked.example:443", signIn: signIn(relay))
+        XCTAssertTrue(status.contains("502"), status)
+    }
+
+    /// A proxy that wants a sign-in is answered by the extension, as
+    /// onAuthRequired answers in Chrome, and the sign-in is kept for it.
+    func testRelayAsksTheExtensionWhenItsProxyWantsASignIn() async throws {
+        let echo = try await echo()
+        let seen = Counter()
+        let proxy = try await signedProxy(to: echo.port, seen: seen)
+        let asked = Counter()
+        let relay = ExtensionProxyRelay { challenge in
+            asked.add("\(challenge.proxyHost):\(challenge.proxyPort) \(challenge.realm) \(challenge.url)")
+            return ProxyCredentials(username: "user", password: "secret")
+        }
+        relay.rules = try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": [
+            "data": "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:\(proxy.port)'; }", "mandatory": true]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        var (status, back) = try await ping(through: port, to: "tailchrome-proxy-auth.invalid:443", signIn: signIn(relay))
+        XCTAssertTrue(status.contains("200"), status)
+        XCTAssertEqual(back, "ping")
+        XCTAssertEqual(asked.all, ["127.0.0.1:\(proxy.port) helper https://tailchrome-proxy-auth.invalid/"])
+        XCTAssertEqual(seen.all.count, 2, "once without a sign-in, once with")
+
+        // The sign-in is kept for that proxy: the next tunnel isn't asked about.
+        (status, back) = try await ping(through: port, to: "nas.tail0000.ts.net:443", signIn: signIn(relay))
+        XCTAssertEqual(back, "ping")
+        XCTAssertEqual(asked.all.count, 1)
+        XCTAssertTrue(seen.all.last?.hasPrefix("CONNECT nas.tail0000.ts.net:443 ") == true)
+    }
+
+    /// A sign-in isn't handed on when another extension takes the proxy.
+    func testSignInsAreForgottenOnHandover() async throws {
+        let echo = try await echo()
+        let proxy = try await signedProxy(to: echo.port, seen: Counter())
+        let asked = Counter()
+        let relay = ExtensionProxyRelay { _ in
+            asked.add("asked")
+            return ProxyCredentials(username: "user", password: "secret")
+        }
+        relay.rules = try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["scheme": "http", "host": "127.0.0.1", "port": Int(proxy.port)]]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+        _ = try await ping(through: port, to: "a.example:443", signIn: signIn(relay))
+        _ = try await ping(through: port, to: "b.example:443", signIn: signIn(relay))
+        XCTAssertEqual(asked.all.count, 1)
+        relay.forgetSignIns()
+        let (_, back) = try await ping(through: port, to: "c.example:443", signIn: signIn(relay))
+        XCTAssertEqual(back, "ping")
+        XCTAssertEqual(asked.all.count, 2)
+    }
+
+    /// A private tab's sign-in to a proxy is kept apart from an ordinary
+    /// tab's.
+    func testOnlyAnExtensionWithChromesPermissionsMayAnswerASignIn() {
+        guard #available(macOS 15.4, *) else { return }
+        XCTAssertTrue(ExtensionProxyAuth.mayAnswer(["webRequest", "webRequestAuthProvider"]))
+        XCTAssertTrue(ExtensionProxyAuth.mayAnswer(["webRequest", "webRequestBlocking"]))
+        XCTAssertFalse(ExtensionProxyAuth.mayAnswer(["webRequestAuthProvider"]), "webRequest itself is needed, as in Chrome")
+        XCTAssertFalse(ExtensionProxyAuth.mayAnswer(["webRequestBlocking", "proxy"]))
+        XCTAssertFalse(ExtensionProxyAuth.mayAnswer(["webRequest", "proxy", "<all_urls>"]))
+    }
+
+    func testOnlyAnExtensionThatReachesTheAddressHearsOfASignIn() {
+        guard #available(macOS 15.4, *) else { return }
+        // The one in control included, as Chrome gates a blocking listener.
+        XCTAssertTrue(ExtensionProxyAuth.hears(access: true, inPrivate: false, letIntoPrivate: false))
+        XCTAssertFalse(ExtensionProxyAuth.hears(access: false, inPrivate: false, letIntoPrivate: true))
+        XCTAssertFalse(ExtensionProxyAuth.hears(access: true, inPrivate: true, letIntoPrivate: false))
+        XCTAssertTrue(ExtensionProxyAuth.hears(access: true, inPrivate: true, letIntoPrivate: true))
+    }
+
+    func testSignInsAreKeptApartForPrivateTabs() {
+        XCTAssertNotEqual(ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: true),
+                          ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: false))
+        XCTAssertEqual(ExtensionProxyRelay.signInKey("P.example", 8080, inPrivate: false),
+                       ExtensionProxyRelay.signInKey("p.example", 8080, inPrivate: false))
+    }
+
+    func testChallengeRealm() {
+        let head = Data("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"tailchrome\"\r\n\r\n".utf8)
+        XCTAssertEqual(ExtensionProxyRelay.status(head), 407)
+        let (scheme, realm) = ExtensionProxyRelay.challenge(head)
+        XCTAssertEqual(scheme, "basic")
+        XCTAssertEqual(realm, "tailchrome")
+        let both = Data("HTTP/1.1 407 x\r\nProxy-Authenticate: Digest realm=\"d\"\r\nProxy-Authenticate: Basic realm=\"b\"\r\n\r\n".utf8)
+        XCTAssertEqual(ExtensionProxyRelay.challenge(both).0, "basic")
+        XCTAssertEqual(ExtensionProxyRelay.challenge(both).1, "b")
+    }
+
+    /// An HTTPS proxy is spoken to over TLS from the first byte: neither
+    /// the CONNECT nor a sign-in ever goes in the clear, and one that
+    /// doesn't answer as TLS is no way out, never the same in plain TCP.
+    func testAnHTTPSProxyIsReachedOnlyOverTLS() async throws {
+        let seen = Counter()
+        let fake = try Server { connection in
+            guard let data = try? await connection.receiveSome() else { return }
+            seen.add(data.prefix(3).map { String(format: "%02x", $0) }.joined()
+                     + (String(decoding: data, as: UTF8.self).contains("CONNECT") ? " CONNECT" : ""))
+            try? await connection.sendAll(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+            connection.cancel()
+        }
+        try await fake.start()
+        let relay = ExtensionProxyRelay { _ in ProxyCredentials(username: "user", password: "secret") }
+        relay.rules = try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": [
+            "data": "function FindProxyForURL(url, host) { return 'HTTPS localhost:\(fake.port)'; }", "mandatory": true]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+        let (status, _) = try await ping(through: port, to: "a.example:443", signIn: signIn(relay))
+        XCTAssertTrue(status.contains("502"), status)
+        XCTAssertFalse(seen.all.isEmpty)
+        // 16 03: a TLS handshake.
+        XCTAssertTrue(seen.all.allSatisfy { $0.hasPrefix("1603") && !$0.contains("CONNECT") }, "\(seen.all)")
+    }
+
+    /// A proxy that asks only for Digest isn't sent a Basic sign-in, which
+    /// would carry the password in the clear: its 407 is passed on.
+    func testAProxyAskingOnlyForDigestIsntSentAPassword() async throws {
+        let seen = Counter()
+        let proxy = try Server { connection in
+            guard let (head, _) = try? await connection.readHead() else { return }
+            seen.add(String(decoding: head, as: UTF8.self))
+            try? await connection.sendAll(Data("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Digest realm=\"d\", nonce=\"n\"\r\nContent-Length: 0\r\n\r\n".utf8))
+            connection.cancel()
+        }
+        try await proxy.start()
+        let asked = Counter()
+        let relay = ExtensionProxyRelay { _ in
+            asked.add("asked")
+            return ProxyCredentials(username: "user", password: "secret")
+        }
+        relay.rules = try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["scheme": "http", "host": "127.0.0.1", "port": Int(proxy.port)]]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+        let (status, _) = try await ping(through: port, to: "a.example:443", signIn: signIn(relay))
+        XCTAssertTrue(status.contains("407"), status)
+        XCTAssertEqual(asked.all, [])
+        XCTAssertEqual(seen.all.count, 1)
+        XCTAssertFalse(seen.all.first?.contains("Proxy-Authorization") ?? true)
+    }
+
     func testAProxyThatSaysNothingIsLetGo() async throws {
         let silent = try Server { _ in }
         try await silent.start()
@@ -303,6 +493,234 @@ final class ExtensionProxyTests: XCTestCase {
         let (status, back) = try await ping(through: port, to: "127.0.0.1:\(echo.port)", signIn: signIn(relay))
         XCTAssertTrue(status.contains("502"), status)
         XCTAssertEqual(back, "")
+    }
+
+    func testAbsoluteForm() throws {
+        let made = try XCTUnwrap(ExtensionProxyRelay.absolute(
+            Data("HEAD / HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid\r\nConnection: keep-alive\r\n\r\n".utf8),
+            host: "tailchrome-proxy-auth.invalid", port: 80))
+        XCTAssertEqual(String(decoding: made, as: UTF8.self),
+                       "HEAD http://tailchrome-proxy-auth.invalid/ HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid\r\n"
+                       + "Connection: close\r\n\r\n")
+        let socket = try XCTUnwrap(ExtensionProxyRelay.absolute(
+            Data("GET /ws HTTP/1.1\r\nHost: h:8080\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".utf8),
+            host: "h", port: 8080))
+        XCTAssertTrue(String(decoding: socket, as: UTF8.self).hasPrefix("GET http://h:8080/ws HTTP/1.1\r\n"))
+        XCTAssertTrue(String(decoding: socket, as: UTF8.self).contains("Connection: Upgrade"), "an upgrade keeps its connection")
+        // Only the host the tunnel was asked for, and only HTTP/1.x.
+        XCTAssertNotNil(ExtensionProxyRelay.absolute(Data("GET http://H/a HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(ExtensionProxyRelay.absolute(Data("GET http://other/ HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(ExtensionProxyRelay.absolute(Data("GET http://h:81/ HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(ExtensionProxyRelay.absolute(Data("GET / HTTP/2\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(ExtensionProxyRelay.absolute(Data("GET * HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+    }
+
+    /// A plain http:// page, which WebKit asks for with CONNECT to port 80,
+    /// reaches an HTTP proxy as Chrome sends it: the request in absolute
+    /// form.
+    func testPlainHTTPGoesToTheProxyInAbsoluteForm() async throws {
+        let seen = Counter()
+        let proxy = try Server { connection in
+            guard let (head, _) = try? await connection.readHead() else { return }
+            let text = String(decoding: head, as: UTF8.self)
+            seen.add(text.components(separatedBy: "\r\n").first ?? "")
+            try? await connection.sendAll(Data("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".utf8))
+            connection.cancel()
+        }
+        try await proxy.start()
+        let relay = ExtensionProxyRelay()
+        relay.rules = try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["host": "127.0.0.1", "port": proxy.port]]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: .tcp)
+        defer { client.cancel() }
+        try await client.ready(on: .global())
+        try await client.sendAll(Data("CONNECT tailchrome-proxy-auth.invalid:80 HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid:80\r\n\(signIn(relay))\r\n".utf8))
+        let (tunnel, _) = try await client.readHead()
+        XCTAssertTrue(String(decoding: tunnel, as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+        try await client.sendAll(Data("HEAD / HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid\r\n\r\n".utf8))
+        let (answer, _) = try await client.readHead()
+        XCTAssertTrue(String(decoding: answer, as: UTF8.self).hasPrefix("HTTP/1.1 204"), String(decoding: answer, as: UTF8.self))
+        XCTAssertEqual(seen.all, ["HEAD http://tailchrome-proxy-auth.invalid/ HTTP/1.1"])
+    }
+
+    /// A PAC script is given a plain page's whole address, path and query
+    /// too, as Chrome gives it, though WebKit asks for the page with a
+    /// CONNECT to port 80: Tailchrome's sends only its probe, by its full
+    /// address, to its helper, and blocks everything else on that host.
+    func testThePACScriptIsGivenAPlainPagesWholeAddress() async throws {
+        let seen = Counter()
+        let proxy = try Server { connection in
+            guard let (head, _) = try? await connection.readHead() else { return }
+            seen.add(String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n").first ?? "")
+            try? await connection.sendAll(Data("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".utf8))
+            connection.cancel()
+        }
+        try await proxy.start()
+        let relay = ExtensionProxyRelay()
+        relay.rules = try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": ["data": """
+            function FindProxyForURL(url, host) {
+              if (url === "http://probe.invalid/?prepare=x") return "PROXY 127.0.0.1:\(proxy.port)";
+              return "HTTPS 127.0.0.1:1";
+            }
+            """, "mandatory": true]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        func ask(_ path: String) async throws -> String {
+            let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: .tcp)
+            defer { client.cancel() }
+            try await client.ready(on: .global())
+            try await client.sendAll(Data("CONNECT probe.invalid:80 HTTP/1.1\r\nHost: probe.invalid:80\r\n\(signIn(relay))\r\n".utf8))
+            let (tunnel, _) = try await client.readHead()
+            XCTAssertTrue(String(decoding: tunnel, as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+            try await client.sendAll(Data("HEAD \(path) HTTP/1.1\r\nHost: probe.invalid\r\n\r\n".utf8))
+            let (answer, _) = try await client.readHead()
+            return String(decoding: answer, as: UTF8.self)
+        }
+        let probe = try await ask("/?prepare=x")
+        XCTAssertTrue(probe.hasPrefix("HTTP/1.1 204"), probe)
+        let other = try await ask("/other")
+        XCTAssertTrue(other.hasPrefix("HTTP/1.1 502"), other)
+        XCTAssertEqual(seen.all, ["HEAD http://probe.invalid/?prepare=x HTTP/1.1"])
+    }
+
+    /// The request inside a tunnel to port 80 is for the CONNECT's own host
+    /// and port, and HTTP/1.x, or it isn't read.
+    func testTheRequestInsideATunnelIsForItsOwnHost() throws {
+        typealias Head = ExtensionProxyRelay.Head
+        let head = try XCTUnwrap(Head.inside(Data("GET /a?b HTTP/1.1\r\nHost: h\r\nProxy-X: y\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertEqual(head.url, "http://h/a?b")
+        XCTAssertEqual(String(decoding: head.forward ?? Data(), as: UTF8.self), "GET /a?b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+        XCTAssertEqual(Head.inside(Data("GET /x HTTP/1.1\r\n\r\n".utf8), host: "h", port: 8080)?.url, "http://h:8080/x")
+        XCTAssertNotNil(Head.inside(Data("GET http://H/ HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(Head.inside(Data("GET http://other/ HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(Head.inside(Data("GET / HTTP/2\r\n\r\n".utf8), host: "h", port: 80))
+        XCTAssertNil(Head.inside(Data("CONNECT h:80 HTTP/1.1\r\n\r\n".utf8), host: "h", port: 80))
+    }
+
+    /// A plain request that meets a 407 is signed in to and sent again:
+    /// how Tailchrome's helper answers its probe.
+    func testAPlainRequestIsSignedInAfterA407() async throws {
+        let seen = Counter()
+        let proxy = try Server { connection in
+            guard let (head, _) = try? await connection.readHead() else { return }
+            let text = String(decoding: head, as: UTF8.self)
+            seen.add(text.components(separatedBy: "\r\n").first ?? "")
+            let signed = text.contains("Proxy-Authorization: Basic " + Data("user:secret".utf8).base64EncodedString())
+            let answer = signed
+                ? "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                : "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Tailchrome\"\r\nContent-Length: 0\r\n\r\n"
+            try? await connection.sendAll(Data(answer.utf8))
+            connection.cancel()
+        }
+        try await proxy.start()
+        let relay = ExtensionProxyRelay { challenge in
+            challenge.realm == "Tailchrome" ? ProxyCredentials(username: "user", password: "secret") : nil
+        }
+        relay.rules = try ExtensionProxyRules.read(["mode": "pac_script", "pacScript": [
+            "data": "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:\(proxy.port)'; }", "mandatory": true]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: .tcp)
+        defer { client.cancel() }
+        try await client.ready(on: .global())
+        try await client.sendAll(Data("CONNECT tailchrome-proxy-auth.invalid:80 HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid:80\r\n\(signIn(relay))\r\n".utf8))
+        let (tunnel, _) = try await client.readHead()
+        XCTAssertTrue(String(decoding: tunnel, as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+        try await client.sendAll(Data("HEAD / HTTP/1.1\r\nHost: tailchrome-proxy-auth.invalid\r\n\r\n".utf8))
+        let (answer, _) = try await client.readHead()
+        XCTAssertTrue(String(decoding: answer, as: UTF8.self).hasPrefix("HTTP/1.1 204"), String(decoding: answer, as: UTF8.self))
+        XCTAssertEqual(seen.all, Array(repeating: "HEAD http://tailchrome-proxy-auth.invalid/ HTTP/1.1", count: 2))
+    }
+
+    /// The sign-in goes on a plain request, and only a request whose body
+    /// is all here is sent again.
+    func testTheSignInGoesOnAPlainRequest() throws {
+        let made = try XCTUnwrap(ExtensionProxyRelay.absolute(
+            Data("HEAD / HTTP/1.1\r\nHost: h\r\n\r\n".utf8), host: "h", port: 80,
+            credentials: ProxyCredentials(username: "u", password: "p")))
+        XCTAssertEqual(String(decoding: made, as: UTF8.self),
+                       "HEAD http://h/ HTTP/1.1\r\nHost: h\r\nConnection: close\r\nProxy-Authorization: Basic dTpw\r\n\r\n")
+        XCTAssertTrue(ExtensionProxyRelay.whole(Data("POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n".utf8), Data("abc".utf8)))
+        XCTAssertFalse(ExtensionProxyRelay.whole(Data("POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n".utf8), Data("abc".utf8)))
+        XCTAssertFalse(ExtensionProxyRelay.whole(Data("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".utf8), Data()))
+    }
+
+    /// A client that opens the tunnel to port 80 and then says nothing is
+    /// let go, as one that says nothing at all is, and nothing reaches the
+    /// proxy.
+    func testASilentTunnelToPort80IsLetGo() async throws {
+        let seen = Counter()
+        let proxy = try Server { connection in
+            if let (head, _) = try? await connection.readHead() { seen.add(String(decoding: head, as: UTF8.self)) }
+            connection.cancel()
+        }
+        try await proxy.start()
+        let relay = ExtensionProxyRelay()
+        relay.headTime = 0.3
+        relay.rules = try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["host": "127.0.0.1", "port": proxy.port]]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: .tcp)
+        defer { client.cancel() }
+        try await client.ready(on: .global())
+        try await client.sendAll(Data("CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\n\(signIn(relay))\r\n".utf8))
+        let (tunnel, _) = try await client.readHead()
+        XCTAssertTrue(String(decoding: tunnel, as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+        let started = Date()
+        let more = try? await client.receiveSome()
+        XCTAssertNil(more ?? nil, "closed")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertTrue(seen.all.isEmpty)
+    }
+
+    func testAnswerToAPlainRequestCloses() throws {
+        let closed = String(decoding: ExtensionProxyRelay.closing(Data(
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nContent-Length: 2\r\n\r\n".utf8)), as: UTF8.self)
+        XCTAssertEqual(closed, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+        let upgrade = Data("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".utf8)
+        XCTAssertEqual(ExtensionProxyRelay.closing(upgrade), upgrade, "a WebSocket keeps its connection")
+    }
+
+    /// A plain request sent straight to a server that keeps the connection
+    /// open anyway: the client is told to close, so its next request, for
+    /// another host, can't go to that server.
+    func testAPlainRequestSentStraightIsAnsweredClosing() async throws {
+        let seen = Counter()
+        let origin = try Server { connection in
+            guard let (head, _) = try? await connection.readHead() else { return }
+            seen.add(String(decoding: head, as: UTF8.self))
+            try? await connection.sendAll(Data("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok".utf8))
+            // Kept open, as a server that ignores "Connection: close" would.
+            while let more = try? await connection.receiveSome(), !more.isEmpty { seen.add(String(decoding: more, as: UTF8.self)) }
+        }
+        try await origin.start()
+        let relay = ExtensionProxyRelay()
+        relay.rules = try ExtensionProxyRules.read(["mode": "fixed_servers", "rules": [
+            "singleProxy": ["host": "p.invalid", "port": 8080], "bypassList": ["127.0.0.1"]]])
+        let port = try await start(relay)
+        defer { relay.stop() }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: .tcp)
+        defer { client.cancel() }
+        try await client.ready(on: .global())
+        try await client.sendAll(Data("GET http://127.0.0.1:\(origin.port)/a HTTP/1.1\r\nHost: 127.0.0.1:\(origin.port)\r\n\(signIn(relay))\r\n".utf8))
+        let (interim, after) = try await client.readHead()
+        XCTAssertTrue(String(decoding: interim, as: UTF8.self).hasPrefix("HTTP/1.1 100"))
+        var rest = after
+        while rest.range(of: Data("\r\n\r\n".utf8)) == nil, let more = try await client.receiveSome(), !more.isEmpty { rest.append(more) }
+        let answer = String(decoding: rest, as: UTF8.self)
+        XCTAssertTrue(answer.hasPrefix("HTTP/1.1 200 OK\r\n"), answer)
+        XCTAssertTrue(answer.contains("Connection: close\r\n"), answer)
+        XCTAssertFalse(answer.contains("keep-alive"), answer)
+        XCTAssertEqual(seen.all.first?.components(separatedBy: "\r\n").first, "GET /a HTTP/1.1")
+        XCTAssertFalse(seen.all.first?.contains("Proxy-Authorization") ?? true, "the relay's secret stays here")
     }
 
     func testDirectAndSOCKS5() async throws {
