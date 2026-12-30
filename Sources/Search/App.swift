@@ -1505,8 +1505,9 @@ struct ContentView: View {
         }
     }
 
-    var body: some View {
-        let _ = Bench.count("content")
+    // The window with its overlays and environment, apart from `body` so the
+    // compiler can type-check the chain in reasonable time (Swift 6.3).
+    private var dressedWindow: some View {
         window_
             // The column folded away, and out again at the edge (see Fold.swift).
             .overlay(alignment: sideOnRight ? .trailing : .leading) {
@@ -1584,6 +1585,12 @@ struct ContentView: View {
             // is pressed the page is on its way, and the field is not what
             // there is to watch.
             .animation(browser.fieldShowing ? Motion.settle : Motion.quick, value: browser.fieldShowing)
+    }
+
+    // `dressedWindow` held in place and kept in step with the settings; apart
+    // from `body` for the same reason.
+    private var settledWindow: some View {
+        dressedWindow
             // Follow the native title bar in full screen. The page stays in
             // place when the menu bar overlays it or the buttons sit beside the tabs.
             .padding(.top, browser.revealPush)
@@ -1626,6 +1633,11 @@ struct ContentView: View {
             // Stepping away to another app: macOS draws its own resting
             // buttons, and on a light window they come out nearly white. Ours
             // go on in their place until the app comes back.
+    }
+
+    var body: some View {
+        let _ = Bench.count("content")
+        settledWindow
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 browser.tabSwitcher.cancel()
                 if browser.commandHeld { browser.commandHeld = false }
